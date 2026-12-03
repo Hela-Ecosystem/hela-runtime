@@ -760,59 +760,28 @@ function extractPath(text: string): string | undefined {
   return match[1].slice(0, end);
 }
 
-interface NamedTarget { value: string; start: number; end: number; scope: boolean }
+// One pass, one alternative per kind: a quoted span (any quote, spaces kept), an unquoted token with a slash (URLs
+// excluded), a filename with a known extension, a bare well-known name. Matches never overlap, so the scan is linear.
+const NAMED_PATH = new RegExp([
+  String.raw`["'\x60“‘][^"'\x60”’\n]*(?:\/|\.[a-z0-9]{1,8})[^"'\x60”’\n]*["'\x60”’]`,
+  String.raw`(?<![\w.~:/-])(?:~|\.{1,2})?(?:[\w.~-]*\/)+[^\s"'\x60<>()[\]“”‘’]*`,
+  FILENAME_PATTERN.source,
+  String.raw`\b(?:README|LICENSE|CHANGELOG|NOTICE|Dockerfile|Makefile)\b`,
+].join('|'), 'gi');
 
-// A quoted path keeps its spaces; backticks are commands, not paths.
-const QUOTED_TARGET = /["'“‘]((?:~\/|\.{1,2}\/|\/)[^"'”’\n]+|[^"'”’\s/]+\.[a-z0-9]{1,8})["'”’]/gi;
-const UNQUOTED_PATH = /(?<![\w.~:/-])(?:~\/|\.{1,2}\/|\/)[^\s"'`<>()[\]“”‘’]+/g;
-const BARE_NAME = /\b(?:README(?:\.md)?|LICENSE|CHANGELOG(?:\.md)?|NOTICE|Dockerfile|Makefile)\b/g;
-const SCOPE_LEAD = /\b(?:under|inside|within|in)\s+(?:the\s+)?(?:(?:directory|folder|dir)\s+)?$/i;
-
-/** Every path or filename the task names, in order: quoted ones whole, unquoted ones without sentence punctuation. */
-function namedTargets(text: string): NamedTarget[] {
-  const found: NamedTarget[] = [];
-  const add = (value: string, start: number, end: number): void => {
-    if (!value || found.some((target) => start < target.end && end > target.start)) return;
-    found.push({ value, start, end, scope: SCOPE_LEAD.test(text.slice(Math.max(0, start - 40), start)) });
-  };
-  for (const match of text.matchAll(QUOTED_TARGET)) add(match[1], match.index, match.index + match[0].length);
-  for (const pattern of [UNQUOTED_PATH, new RegExp(FILENAME_PATTERN.source, 'gi'), BARE_NAME]) {
-    for (const match of text.matchAll(pattern)) {
-      let end = match[0].length;
-      while (end > 1 && '.,;:!?'.includes(match[0][end - 1])) end--;
-      add(match[0].slice(0, end), match.index, match.index + end);
-    }
-  }
-  return found.sort((a, b) => a.start - b.start);
+/** How many distinct paths or filenames the task names. */
+function namedPathCount(text: string): number {
+  const seen = new Set<string>();
+  for (const match of text.matchAll(NAMED_PATH)) seen.add(match[0].replace(/^["'\x60“‘]|["'\x60”’]$/g, '').replace(/[.,;:!?]+$/, ''));
+  return seen.size;
 }
 
-/** Which named target each path argument of a mutating tool must be: verbs pick the object, "to"/"into" the destination. */
-const TARGET_ROLES: Record<string, Array<{ key: string; destination: boolean; verbs: RegExp }>> = {
-  write_file: [{ key: 'path', destination: true, verbs: /\b(?:write|create|save|make|append|edit|overwrite|update|generate)\b/gi }],
-  create_directory: [{ key: 'path', destination: true, verbs: /\b(?:create|make|mkdir|add)\b/gi }],
-  delete_file: [{ key: 'path', destination: false, verbs: /\b(?:delete|remove|erase|rm|unlink)\b/gi }],
-  copy_file: [
-    { key: 'source', destination: false, verbs: /\b(?:copy|duplicate|cp)\b/gi },
-    { key: 'destination', destination: true, verbs: /(?!)/g },
-  ],
-  move_file: [
-    { key: 'source', destination: false, verbs: /\b(?:move|rename|mv)\b/gi },
-    { key: 'destination', destination: true, verbs: /(?!)/g },
-  ],
-};
-const DESTINATION_LEAD = /\b(?:to|into|as|at)\s+(?:the\s+)?(?:(?:file|directory|folder|dir|path)\s+)?$/i;
+const SCOPE_LEAD = /\b(?:under|inside|within|in)\s+(?:the\s+)?(?:(?:directory|folder|dir)\s+)?["'\x60“‘]?$/i;
 
-/** The named target a role refers to, or undefined when the task does not say which one. */
-function boundTarget(text: string, targets: NamedTarget[], role: { destination: boolean; verbs: RegExp }): NamedTarget | undefined {
-  if (role.destination) {
-    const destination = targets.find((target) => DESTINATION_LEAD.test(text.slice(Math.max(0, target.start - 40), target.start)));
-    if (destination) return destination;
-  }
-  for (const verb of text.matchAll(role.verbs)) {
-    const next = targets.find((target) => target.start >= verb.index + verb[0].length);
-    if (next && !(role.destination === false && DESTINATION_LEAD.test(text.slice(Math.max(0, next.start - 40), next.start)))) return next;
-  }
-  return targets.length === 1 ? targets[0] : undefined;
+/** The path named after "under", "inside", "within" or "in" delimits where to act; it is not the object itself. */
+function namesScope(text: string, value: string): boolean {
+  const at = text.indexOf(value);
+  return at >= 0 && SCOPE_LEAD.test(text.slice(Math.max(0, at - 40), at));
 }
 
 /** A path named in the task that exists as a regular file, whatever its extension ("NOTICE", "Makefile"). */
@@ -904,11 +873,13 @@ const RUN_REQUEST = /^(?:run|execute|exec|launch|invoke)\b(?!\s+(?:is|was|are|me
 
 /**
  * The permission gate reads English only, so it cannot be trusted to have understood a task it calls unrestricted
- * ("Jangan ubah file apa pun, tampilkan status" let the model run `touch`). A command the model wrote runs only when a
- * clause of the task opens with an order to run something; a mention ("explain the run subcommand") is not one (RT-12).
+ * ("Jangan ubah file apa pun, tampilkan status" let the model run `touch`). A command the model wrote runs only when
+ * the task opens with an order to run something, after fillers and English bans; a mention, label or quotation later
+ * in the task is not one (RT-12). Other tasks get a backticked or runtime-written command, or none.
  */
 function mayRunModelCommand(task: string): boolean {
-  return spokenText(task).split(CLAUSE_BREAK).some((clause) => RUN_REQUEST.test(clause.replace(LEAD_FILLER, '').trim()));
+  const opening = spokenText(task).split(CLAUSE_BREAK).map((clause) => clause.trim()).find(Boolean) ?? '';
+  return /^[a-z]/i.test(opening) && RUN_REQUEST.test(opening.replace(LEAD_FILLER, '').trim());
 }
 
 function looksLikeCssSelector(value: unknown): boolean {
@@ -1153,10 +1124,10 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       delete args.fileTypes;
       repairs.push('fileTypes: invalid filter removed');
     }
-  } else if (byName === 'get_file_info') {
-    set('path', resolveFilePath(quotedPath ?? file, context) ?? args.path, 'path named in the task');
-  } else if (byName === 'create_directory' || byName === 'delete_file' || byName === 'copy_file' || byName === 'move_file') {
-    bindTargets(byName, args, task, context, set);
+  } else if (byName === 'create_directory') {
+    // "Create a directory at /tmp/x" ran on the installation root (RT-11). mkdir destroys nothing, so filling the named
+    // path is safe; a scope ("under /tmp/reports") is left to the model's child path.
+    if (quotedPath && !namesScope(task, quotedPath)) set('path', quotedPath, 'path named in the task');
   } else if (byName === 'read_file') {
     set('path', resolveFilePath(file ?? namedExistingFile(task) ?? quotedPath, context) ?? args.path, 'resolved file path');
     // The schema default is utf8. A small model regularly invents latin1 or
@@ -1168,7 +1139,9 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     if (typeof args.offset !== 'number') delete args.offset;
     if (typeof args.limit !== 'number') delete args.limit;
   } else if (byName === 'write_file') {
-    bindTargets(byName, args, task, context, set);
+    // Only a task naming exactly one path decides the target: with several, the first named is often the input
+    // ("summarise /tmp/src.md into /tmp/out.md"), so the model's choice stands.
+    if (namedPathCount(task) === 1) set('path', resolveFilePath(file ?? quotedPath, context, true) ?? args.path, 'resolved file path');
     const content = typeof args.content === 'string' ? args.content.trim() : '';
     const wantsDocument = /\b(summary|notes?|report|document|readme|article|write-?up)\b/i.test(task);
     const meta = /^(absolute paths?|the content|content|current directory|workspace root|chosen tool|generate|task:)/i.test(content);
@@ -1266,41 +1239,27 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
   return { args, repairs };
 }
 
-function normalizedPath(value: string): string {
-  const normalized = path.normalize(value);
-  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+/** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
+function protectsInput(task: string): boolean {
+  return [...straightQuotes(task).matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
-/**
- * The task's own target, never the model's guess: "Create a directory at /tmp/x" ran on the installation root (RT-11).
- * A scope ("under /tmp/reports") keeps the model's child path for misdirectedTarget to check.
- */
-function bindTargets(toolName: string, args: Record<string, unknown>, task: string, context: AgentContext, set: (key: string, value: unknown, reason: string) => void): void {
-  const targets = namedTargets(task);
-  for (const role of TARGET_ROLES[toolName] ?? []) {
-    const bound = boundTarget(task, targets, role);
-    if (bound && !bound.scope) set(role.key, resolveFilePath(bound.value, context, true), 'path named in the task');
-  }
-}
+const OVERWRITING_KEYS: Record<string, string[]> = {
+  write_file: ['path'], delete_file: ['path'], move_file: ['source', 'destination'], copy_file: ['destination'],
+};
 
 /**
- * Every path argument of a mutating filesystem tool must be the target the task names for that role, or inside a
- * named scope. A call the task does not pin down is refused rather than run and reported as done (RT-11).
+ * Which file is "the original" is grammar the runtime cannot parse safely, but it always exists already: under such a
+ * ban, a call that would overwrite, delete or move an existing path is refused. A new output path is still allowed.
  */
-export function misdirectedTarget(tool: AgentTool, args: Record<string, unknown>, task: string, context: AgentContext): string | undefined {
-  const roles = TARGET_ROLES[tool.realName];
-  const targets = namedTargets(task);
-  if (!roles || !targets.length) return undefined;
-  for (const role of roles) {
-    const value = args[role.key];
+export function overwritesProtectedInput(tool: AgentTool, args: Record<string, unknown>, task: string, context: AgentContext): string | undefined {
+  const keys = OVERWRITING_KEYS[tool.realName];
+  if (!keys || !protectsInput(task)) return undefined;
+  for (const key of keys) {
+    const value = args[key];
     if (typeof value !== 'string' || !value.trim()) continue;
-    const bound = boundTarget(task, targets, role);
-    if (!bound) return `cannot tell which named path '${role.key}' should be (${targets.map((target) => target.value).join(', ')})`;
-    const expected = normalizedPath(resolveFilePath(bound.value, context, true) ?? bound.value);
-    const actual = normalizedPath(resolveFilePath(value, context, true) ?? value);
-    if (actual !== expected && !(bound.scope && actual.startsWith(`${expected}/`))) {
-      return `${role.key} ${value} is not the path the task names (${bound.value})`;
-    }
+    const resolved = resolveFilePath(value, context);
+    if (resolved && fs.existsSync(resolved)) return `${key} ${value} already exists and the task protects its original input`;
   }
   return undefined;
 }
@@ -1637,8 +1596,8 @@ export class NativeNeedleAgent {
         continue;
       }
       const repaired = repairArgs(chosen, generated.args, task, history, this.host.agentContext());
-      const mismatch = misdirectedTarget(chosen, repaired.args, task, this.host.agentContext());
-      const validation = mismatch ? { ok: false as const, error: mismatch } : validateArgs(chosen, repaired.args);
+      const protectedInput = overwritesProtectedInput(chosen, repaired.args, task, this.host.agentContext());
+      const validation = protectedInput ? { ok: false as const, error: protectedInput } : validateArgs(chosen, repaired.args);
       if (!validation.ok) {
         history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
         continue;

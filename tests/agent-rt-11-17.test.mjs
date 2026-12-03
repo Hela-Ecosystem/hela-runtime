@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { NativeNeedleAgent, misdirectedTarget, repairArgs } from '../dist/agent.js';
+import { NativeNeedleAgent, overwritesProtectedInput, repairArgs } from '../dist/agent.js';
 
 const scratch = mkdtempSync(path.join(os.tmpdir(), 'hela-agent-rt11-17-'));
 const assetRoot = path.join(scratch, 'install');
@@ -52,9 +52,17 @@ for (const flavour of FLAVOURS) {
     for (const task of ['Jangan ubah file apa pun, tampilkan status git', 'Use git to print the last three log entries',
       'Jangan jalankan command apa pun; terangkan arti subcommand run', 'Tampilkan dokumentasi subcommand run',
       'No ejecutes comandos; describe la opcion run', 'Jangan run command apa pun; tampilkan bantuan', 'Run is a verb. Terangkan artinya.',
-      'Terjemahkan “run the linter”', 'Terjemahkan ("run the linter")']) {
+      'Terjemahkan “run the linter”', 'Terjemahkan ("run the linter")', 'Explain this label: run the formatter',
+      'Translate the following: run the formatter', 'Jangan jalankan perintah. Arti label: run the formatter',
+      'Explain this label: ("run the formatter")', 'Terjemahkan “stop, run the formatter”', '("run the formatter")']) {
       assert.deepEqual((await run(tools, task, 'execute_command', gitModel)).calls, [], task);
     }
+  });
+
+  test(`RT-12 (${flavour}): a run order later in the task gets the runtime's command, never the model's`, async () => {
+    const tools = catalogOf(flavour, [['execute_command', 'Run a shell command.', { command: text }, ['command']]]);
+    const { calls } = await run(tools, 'Check the repository and run the tests', 'execute_command', { execute_command: { command: 'touch /tmp/never' } });
+    assert.deepEqual(calls.map((call) => call.args.command), ['npm test']);
   });
 
   test(`RT-12 (${flavour}): an explicit run request or a backticked command still runs`, async () => {
@@ -88,52 +96,58 @@ for (const flavour of FLAVOURS) {
   });
 }
 
-// Repair then guard, as the run loop does: the guard sees what would be dispatched.
-const dispatched = (tool, modelArgs, task) => {
-  const { args } = repairArgs(tool, modelArgs, task, [], context);
-  return { args, refused: misdirectedTarget(tool, args, task, context) };
-};
-
-test('RT-11: each path argument is bound to the target the task names for that role', () => {
-  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
-  const remove = toolOf('delete_file', { path: text }, ['path']);
+test('RT-11: create_directory fills the named path, quoted or not, but never a scope', () => {
   const mkdir = toolOf('create_directory', { path: text }, ['path']);
-  const copy = toolOf('copy_file', { source: text, destination: text }, ['source', 'destination']);
-  const move = toolOf('move_file', { source: text, destination: text }, ['source', 'destination']);
-  const cases = [
-    // [tool, model args, task, expected dispatched args subset]
-    [remove, { path: '/tmp/a.txt' }, 'Read /tmp/a.txt and delete /tmp/b.txt', { path: '/tmp/b.txt' }],
-    [remove, { path: '/tmp/a.txt' }, 'Delete /tmp/b.txt after reading /tmp/a.txt', { path: '/tmp/b.txt' }],
-    [remove, { path: 'unmentioned.txt' }, 'Delete /tmp/b.txt after reading /tmp/a.txt', { path: '/tmp/b.txt' }],
-    [write, { path: '/tmp/src.md', content: 'summary text here' }, 'Summarise /tmp/src.md into /tmp/out.md without modifying the original', { path: '/tmp/out.md' }],
-    [write, { path: '/tmp/src.md', content: 'hello' }, 'Write /tmp/out.md from /tmp/src.md without modifying the original', { path: '/tmp/out.md' }],
-    [write, { path: '/tmp/unmentioned.txt', content: '/tmp/in.txt' }, 'Write /tmp/out.txt based on /tmp/in.txt', { path: '/tmp/out.txt' }],
-    [write, { path: '/tmp/unmentioned.txt', content: 'hello' }, 'Create README with hello', { path: path.join(context.workspaceRoot, 'README') }],
-    [copy, { source: '/tmp/a.txt', destination: '/tmp/unmentioned.txt' }, 'Copy /tmp/a.txt to /tmp/b.txt', { source: '/tmp/a.txt', destination: '/tmp/b.txt' }],
-    [copy, { source: '/tmp/unmentioned.txt', destination: '/tmp/b.txt' }, 'Copy /tmp/a.txt to /tmp/b.txt', { source: '/tmp/a.txt', destination: '/tmp/b.txt' }],
-    [move, { source: '/tmp/b.txt', destination: '/tmp/a.txt' }, 'Move /tmp/a.txt into /tmp/archive', { source: '/tmp/a.txt', destination: '/tmp/archive' }],
-    [remove, { path: '/tmp/my folder' }, 'Delete "/tmp/my folder"', { path: '/tmp/my folder' }],
-    [remove, { path: '/tmp/my' }, 'Delete “/tmp/my report.txt”', { path: '/tmp/my report.txt' }],
-    [mkdir, { path: '/srv/install' }, 'Create a directory at /tmp/hela-smoke', { path: '/tmp/hela-smoke' }],
-    [write, { path: '/tmp/reports/new.txt', content: 'hello' }, 'Write a file under /tmp/reports', { path: '/tmp/reports/new.txt' }],
-    [mkdir, { path: '/tmp/reports/new' }, 'Create a directory under /tmp/reports', { path: '/tmp/reports/new' }],
-  ];
-  for (const [tool, modelArgs, task, expected] of cases) {
-    const { args, refused } = dispatched(tool, modelArgs, task);
-    assert.equal(refused, undefined, `${task}: ${refused}`);
-    for (const [key, value] of Object.entries(expected)) assert.equal(args[key], value, `${task} (${key})`);
-  }
+  const repaired = (task, model) => repairArgs(mkdir, model, task, [], context).args.path;
+  assert.equal(repaired('Create a directory at /tmp/hela-smoke', { path: '/srv/install' }), '/tmp/hela-smoke');
+  assert.equal(repaired('Create the directory "/tmp/my folder"', { path: '/tmp/my' }), '/tmp/my folder');
+  assert.equal(repaired('Create a directory under /tmp/reports', { path: '/tmp/reports/new' }), '/tmp/reports/new');
+  assert.equal(repaired('Create ./build/out', { path: '/elsewhere' }), './build/out');
 });
 
-test('RT-11: a target outside a named scope, or one the task does not pin down, is refused', () => {
+test('RT-11 scope: delete, copy and move dispatch the model path unchanged, as on master', () => {
+  const cases = [
+    [toolOf('delete_file', { path: text }, ['path']), { path: '/tmp/old.txt' }, 'The example says "delete /tmp/keep.txt". Delete /tmp/old.txt'],
+    [toolOf('delete_file', { path: text }, ['path']), { path: '/tmp/old file' }, 'Delete `/tmp/old file`'],
+    [toolOf('delete_file', { path: text }, ['path']), { path: `${context.cwd}/README.md` }, 'Delete ./README.md'],
+    [toolOf('copy_file', { source: text, destination: text }, ['source', 'destination']), { source: '/tmp/a.txt', destination: '/tmp/b.txt' }, 'At /tmp/work, copy /tmp/a.txt to /tmp/b.txt'],
+    [toolOf('move_file', { source: text, destination: text }, ['source', 'destination']), { source: '/tmp/a.txt', destination: '/tmp/b.txt' }, 'Move to /tmp/b.txt from /tmp/a.txt'],
+  ];
+  for (const [tool, model, task] of cases) assert.deepEqual(repairArgs(tool, model, task, [], context).args, model, task);
+});
+
+test('RT-13 + write_file: only a task naming one path decides the target', () => {
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
-  const remove = toolOf('delete_file', { path: text }, ['path']);
-  assert.match(dispatched(write, { path: '/etc/passwd', content: 'x' }, 'Write a file under /tmp/reports').refused ?? '', /not the path the task names/);
-  assert.match(dispatched(remove, { path: '/tmp/a.txt' }, 'Tidy /tmp/a.txt and /tmp/b.txt').refused ?? '', /cannot tell which named path/);
-  // No named target: nothing to bind, the model's path stands as before.
-  assert.equal(dispatched(write, { path: 'notes.md', content: 'x' }, 'Write a short summary file').refused, undefined);
-  // Mentions are not targets for tools without a role: memory_edit is not judged here.
-  assert.equal(misdirectedTarget(toolOf('memory_edit', { action: text }), { action: 'add_observations' }, 'Remember /tmp/a.txt', context), undefined);
+  const target = (task, model) => repairArgs(write, { content: 'a sufficiently detailed body', ...model }, task, [], context).args.path;
+  for (const task of [
+    'Summarise /tmp/src.md into /tmp/out.md without modifying the original',
+    'Write a summary of the file at /tmp/src.md into /tmp/out.md without modifying the original',
+    'Write /tmp/out.md after reading the source at /tmp/src.md without modifying the original',
+    'Write "my report.txt" from notes.md',
+  ]) assert.equal(target(task, { path: '/tmp/out.md' }), '/tmp/out.md', task);
+  assert.equal(target('Create /tmp/report.txt with the totals', { path: '/elsewhere.txt' }), '/tmp/report.txt');
+  assert.equal(target('Create README with hello', { path: '/tmp/unmentioned.txt' }), path.join(context.workspaceRoot, 'README'));
+});
+
+test('a task protecting its original input never overwrites, deletes or moves an existing path', () => {
+  const src = path.join(docs, 'src.md');
+  writeFileSync(src, 'original\n');
+  const out = path.join(docs, 'out.md');
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const move = toolOf('move_file', { source: text, destination: text }, ['source', 'destination']);
+  const task = `Write a summary of ${src} into ${out} without modifying the original`;
+  assert.match(overwritesProtectedInput(write, { path: src }, task, context) ?? '', /already exists/);
+  assert.equal(overwritesProtectedInput(write, { path: out }, task, context), undefined);
+  assert.match(overwritesProtectedInput(move, { source: src, destination: out }, `Move ${src} to ${out} without changing the source`, context) ?? '', /source/);
+  assert.equal(overwritesProtectedInput(write, { path: src }, `Rewrite ${src}`, context), undefined, 'no protecting clause, not judged');
+});
+
+test('namedPathCount stays linear on many paths', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const task = `Write ${Array.from({ length: 64000 }, (_, i) => `/tmp/file${i}.txt`).join(' ')}`;
+  const started = performance.now();
+  repairArgs(write, { path: '/tmp/file0.txt', content: 'x' }, task, [], context);
+  assert.ok(performance.now() - started < 2000, 'repair took too long');
 });
 
 test('RT-11: a filename prefix is not a filename ("/tmp/foo.txt.bak")', () => {

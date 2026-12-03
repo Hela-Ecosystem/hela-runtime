@@ -1,19 +1,21 @@
 ## [1.5.1] - 2026-12-03
 
 ### Security
-- A shell command written by the model runs only when a clause of the task opens with an order to run something (`run`, `execute`, `exec`, `launch`, `invoke`, after fillers such as "please"). A mention does not count: "explain the run subcommand", "Jangan run command apa pun", or a quoted "run the linter". Backticked commands and the runtime's own commands are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
-- `write_file`, `create_directory`, `delete_file`, `copy_file` and `move_file` act on the target the task names for each argument. The tool's verb picks the object ("delete /tmp/b.txt after reading /tmp/a.txt"), and `to`/`into`/`as`/`at` picks the destination. With one named target, that target is used. A model path outside the bound target, or outside a named scope ("under /tmp/reports"), is refused, as is a call where the task names several paths without saying which one is meant. Before, the first filename in the task was used, so "Write /tmp/out.md from /tmp/src.md" could overwrite the source (RT-11).
+- A shell command written by the model runs only when the task opens with an order to run something (`run`, `execute`, `exec`, `launch`, `invoke`, after fillers such as "please" and after English bans). A later mention, label or quotation does not count: "Explain this label: run the formatter", "Jangan run command apa pun", "Terjemahkan “run the linter”". Backticked commands and the runtime's own commands (`npm test`, `git status`, disk usage) are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
+- When a task protects its own input ("without modifying the original/source/input"), a `write_file`, `delete_file` or `move_file` call, or a `copy_file` destination, aimed at a path that already exists is refused. The original always exists, and the runtime cannot reliably tell from wording which named file it is.
 
 ### Fixed
-- `create_directory` uses the task's path: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11).
-- Quoted paths keep their spaces (`"/tmp/my folder"`, curly quotes included), and bare names (`README`, `LICENSE`, `NOTICE`, `Dockerfile`, `Makefile`) count as targets.
+- `create_directory` uses the path the task names, quoted or not: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11). A scope ("under /tmp/reports") keeps the model's child path.
+- `write_file` takes its path from the task only when the task names exactly one path. With several, the model's choice stands, so "Summarise /tmp/src.md into /tmp/out.md" is no longer forced onto the first file named. `delete_file`, `copy_file` and `move_file` keep the model's arguments, as before.
 - An absolute filename keeps its leading `/`: paths through hidden directories (`/home/u/.local/…/README.md`) and `/tmp/report.txt` were resolved under the workspace (RT-13). A filename prefix is no longer taken for the file (`/tmp/foo.txt.bak` is not `/tmp/foo.txt`).
 - Sentence punctuation no longer ends up in an extracted path (`…/NOTICE.`), and an existing file without an extension is read, not listed (#11, RT-16).
 - Search and expected-text terms end at `.`, `,` or `;` only before whitespace or the end of the text, so `Node.js`, `Python 3.12` and `example.com` stay whole (#12, RT-17).
 
 ### Behaviour changes
-- Tasks that do not order a run no longer execute a command the model made up. Examples: "Fix the build", and "Use git to …" even when the program is named. Ask to run it, or put the command in backticks.
-- A mutating filesystem call is refused when the task names several paths and does not say which one is the target.
+- A task that does not open with a run order gets no command the model made up. Examples: "Fix the build", "Use git to …", and "Check the repo and run the tests" (which still runs the runtime's own `npm test`). Open with the run order, or put the command in backticks.
+
+### Known limits
+- The runtime does not check which named path a mutating call targets. A model that picks the wrong named file is not caught unless the protected-input rule applies. Tracked as RT-18.
 
 ## [1.5.0] - 2026-11-27
 
