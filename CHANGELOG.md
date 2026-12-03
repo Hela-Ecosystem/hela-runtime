@@ -1,3 +1,12 @@
+## [1.5.2] - 2026-12-03
+
+### Fixed
+- `hela.pipe` no longer reports `ok: true` for a step that names a tool its cell does not expose. Such a step fails as `Unknown tool: <tool> is not exposed by <cell>` before the cell is called, and `onError` applies as for any failed step. Some cells answer an unknown name with plain text rather than an error, which the pipe used to pass on as clean output (hela-mcp-ecosystem#11).
+
+### Changed
+- With namespaced names (`HELA_NAMESPACE_TOOLS` not `0`), calling a cell-local name such as `palette` still fails with `-32601`. When exactly one advertised name ends in it, the error now names that one (`hela_phenotype_palette`), so a client can retry with the advertised name. The runtime does not dispatch to the suggested name, and names hidden from the listing are never suggested (hela-mcp-ecosystem#11).
+- Unknown tool names, whether called directly or through a pipe, are logged as `unknown-tool` events on stderr, so the name a client actually sent can be recovered from the service journal.
+
 ## [1.5.1] - 2026-12-03
 
 ### Security

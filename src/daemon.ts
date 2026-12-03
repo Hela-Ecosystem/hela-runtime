@@ -645,6 +645,18 @@ export class HelaRuntime {
         return { content: [{ type: 'text', text: `Pipe failed at step ${i}: cell ${cellKey} not ready` }], isError: true };
       }
 
+      // A tool the cell does not expose (absent, or filtered by the profile) fails the step: the cell's own
+      // "Unknown tool" text is not an error result, so it would otherwise pass as clean output.
+      if (typeof toolName !== 'string' || !cell.tools.has(toolName)) {
+        const message = `Unknown tool: ${String(toolName)} is not exposed by ${cellKey}`;
+        this.logEvent(cellKey, 'unknown-tool', false, typeof toolName === 'string' ? toolName : undefined);
+        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
+        if (failedStep === null) { failedStep = i; firstError = message; }
+        if (onError === 'stop') break;
+        prev = null;
+        continue;
+      }
+
       let stepArgs = step.args ? { ...step.args } : {};
       for (const k of Object.keys(stepArgs)) {
         if (typeof stepArgs[k] !== 'string') continue;
@@ -758,6 +770,23 @@ export class HelaRuntime {
   }
 
   /** The cell a call by this name would reach; the native agent takes a bare `agent_run` before any cell does. */
+  /**
+   * The refusal for a name nobody advertised. With namespaced names a client may send the cell-local
+   * name ("palette"); when exactly one advertised name ends in it, the error names that one. Nothing is
+   * dispatched to it: the caller must retry with the advertised name.
+   */
+  private unknownToolMessage(name: string): string {
+    this.logEvent('__runtime__', 'unknown-tool', false, name);
+    if (!this.namespaced || !/^[\w.-]{1,100}$/.test(name)) return `Unknown tool: ${name}`;
+    const suffix = `_${name}`;
+    const advertised = [...this.toolToCell.entries()]
+      .filter(([exposed, cell]) => exposed.endsWith(suffix) && this.specs.has(cell) && !isRuntimeToolHidden(exposed, cell))
+      .map(([exposed]) => exposed);
+    return advertised.length === 1
+      ? `Unknown tool: ${name}. This endpoint advertises it as ${advertised[0]}; call that name.`
+      : `Unknown tool: ${name}`;
+  }
+
   private routedCell(name: string): string | undefined {
     if (name === 'agent_run' && this.nativeAgentEnabled && this.nativeAgentReady) return undefined;
     return this.toolToCell.get(name);
@@ -998,7 +1027,7 @@ export class HelaRuntime {
       const cellKey = this.toolToCell.get(name)
         ?? (name === 'hela.agent.run' && !this.nativeAgentReady && legacyAgentKnown ? 'hela-mitosis' : undefined);
       if (!cellKey || !this.specs.has(cellKey)) {
-        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
       }
       let cell = this.cells.get(cellKey);
       if ((!cell || !cell.ready) && this.specs.has(cellKey)) {

@@ -44,7 +44,7 @@
                 && !(pkgs.lib.hasPrefix "memory.db-" name)
                 && !(pkgs.lib.hasPrefix "result-" name);
             };
-            npmDepsHash = "sha256-4Otxl0zUJcyW9zxiljncB27IHnMQxY9gUrE8U27xfHM=";
+            npmDepsHash = "sha256-gUEOgNrAHJnpPmCBkObF9vE5iWvScJCSCUeLiKHVrz0=";
             npmFlags = [ "--ignore-scripts" ];
             meta = {
               mainProgram = "hela-runtime";

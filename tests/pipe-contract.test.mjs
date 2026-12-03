@@ -33,9 +33,9 @@ function events(box) {
   return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
 }
 
-async function connect(t) {
+async function connect(t, { namespaced = false } = {}) {
   const box = sandbox();
-  const rt = new HelaRuntime({ ...box, profile: 'dev-workspace', namespaced: false, bootTimeoutMs: 500, toolTimeoutMs: 2000, shutdownGraceMs: 80 });
+  const rt = new HelaRuntime({ ...box, profile: 'dev-workspace', namespaced, bootTimeoutMs: 500, toolTimeoutMs: 2000, shutdownGraceMs: 80 });
   t.after(() => rt.shutdown());
   const client = new Client({ name: 'pipe-contract', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -155,4 +155,52 @@ test('a successful chain pipes the parsed payload and reports ok', { timeout: 10
   const summarized = JSON.parse(body.results[1].result.content[0].text);
   const echoPayload = JSON.parse(body.results[0].result.content[0].text);
   assert.deepEqual(JSON.parse(summarized.got), echoPayload, 'the next step receives the previous payload, not the envelope');
+});
+
+// Issue hela-mcp-ecosystem#11. The fixture answers any name it is sent, much as a cell that returns
+// "Unknown tool" as plain text does, so only the runtime's own gate can tell these calls apart.
+test('a pipe step naming a tool the cell does not expose fails without calling the cell', { timeout: 10000 }, async (t) => {
+  const { box, client } = await connect(t);
+  const response = await client.callTool({
+    name: 'hela.pipe',
+    arguments: { steps: [{ cell: 'hela-fixture', tool: 'get_current_time' }, { cell: 'hela-fixture', tool: 'echo' }] },
+  });
+  const body = payload(response);
+  assert.equal(response.isError, true);
+  assert.equal(body.ok, false);
+  assert.equal(body.status, 'failed');
+  assert.equal(body.failedStep, 0);
+  assert.equal(body.steps, 1, 'onError=stop ends the pipe at the unknown tool');
+  assert.match(body.results[0].error, /Unknown tool: get_current_time is not exposed by hela-fixture/);
+  assert.ok(!events(box).some((event) => event.event === 'get_current_time' || event.event === 'echo'), 'the cell must not be called');
+});
+
+test('namespaced: the advertised name called directly matches an explicit-cell pipe', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t, { namespaced: true });
+  const listed = (await client.listTools()).tools.map((tool) => tool.name);
+  assert.ok(listed.includes('hela_fixture_summarize'));
+  assert.ok(!listed.includes('summarize'), 'the cell-local name is not advertised');
+  const direct = await client.callTool({ name: 'hela_fixture_summarize', arguments: { text: 'variants' } });
+  assert.notEqual(direct.isError, true);
+  const piped = payload(await client.callTool({
+    name: 'hela.pipe', arguments: { steps: [{ cell: 'hela-fixture', tool: 'summarize', args: { text: 'variants' } }] },
+  }));
+  assert.equal(piped.ok, true);
+  assert.deepEqual(piped.results[0].result.content, direct.content, 'inner output is the same either way');
+  assert.deepEqual(JSON.parse(direct.content[0].text), { success: true, got: 'variants', prev: null });
+});
+
+test('namespaced: a cell-local name is refused, names the advertised one, and is not dispatched', { timeout: 10000 }, async (t) => {
+  const { box, client } = await connect(t, { namespaced: true });
+  await assert.rejects(
+    client.callTool({ name: 'summarize', arguments: { text: 'x' } }),
+    (error) => error.code === -32601 && /Unknown tool: summarize\. This endpoint advertises it as hela_fixture_summarize/.test(error.message),
+  );
+  await assert.rejects(client.callTool({ name: 'no_such_tool', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message));
+  assert.ok(!events(box).some((event) => event.event === 'summarize'), 'a hint never dispatches');
+});
+
+test('flat names: an unknown name gets no hint', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t);
+  await assert.rejects(client.callTool({ name: 'hela_fixture_echo', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message));
 });
