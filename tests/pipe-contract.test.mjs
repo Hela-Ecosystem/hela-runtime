@@ -172,6 +172,7 @@ test('a pipe step naming a tool the cell does not expose fails without calling t
   assert.equal(body.failedStep, 0);
   assert.equal(body.steps, 1, 'onError=stop ends the pipe at the unknown tool');
   assert.match(body.results[0].error, /Unknown tool: get_current_time is not exposed by hela-fixture/);
+  assert.match(body.error, /Unknown tool: get_current_time is not exposed by hela-fixture/, 'the top-level error names the failed step');
   assert.ok(!events(box).some((event) => event.event === 'get_current_time' || event.event === 'echo'), 'the cell must not be called');
 });
 
@@ -190,6 +191,7 @@ test('with onError=continue an unknown tool passes nothing on, and a malformed n
   assert.equal(body.ok, false);
   assert.equal(body.steps, 5);
   assert.equal(body.failedStep, 1);
+  assert.match(body.error, /Unknown tool: nope is not exposed/);
   assert.deepEqual(JSON.parse(body.results[2].result.content[0].text), { success: true, got: null, prev: null }, 'the echo output must not skip past the failed step');
   assert.equal(body.results[3].ok, false);
   assert.match(body.results[3].error, /Pipe step 3 has no tool name/);

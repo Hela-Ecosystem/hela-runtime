@@ -930,9 +930,13 @@ export class HelaRuntime {
   private unknownToolMessage(name: string): string {
     this.logEvent('__runtime__', 'unknown-tool', false, name || 'missing');
     if (!this.namespaced || !/^[\w.-]{1,100}$/.test(name)) return `Unknown tool: ${name}`;
-    const advertised = this.listedTools()
-      .map((tool) => tool.name)
-      .filter((exposed) => exposed !== name && this.toolToReal.get(exposed) === name);
+    // The namespaced form is fixed, so candidates are built, not searched for. Only when one is routed is the
+    // listing built, to keep the hint to names a client can actually see.
+    const candidates = [...this.specs.keys()]
+      .map((cell) => `hela_${cell.replace(/^hela-/, '')}_${name}`)
+      .filter((exposed) => exposed !== name && this.toolToCell.has(exposed));
+    const listed = candidates.length ? new Set(this.listedTools().map((tool) => tool.name)) : new Set<string>();
+    const advertised = candidates.filter((exposed) => listed.has(exposed));
     return advertised.length === 1
       ? `Unknown tool: ${name}. This endpoint advertises it as ${advertised[0]}; call that name.`
       : `Unknown tool: ${name}`;
