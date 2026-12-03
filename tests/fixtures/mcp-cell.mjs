@@ -20,6 +20,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
     send(request.id, { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'isolated-fixture', version: '1.0.0' } });
+  } else if (request.method === 'tools/list' && mode === 'paged') {
+    const later = request.params?.cursor === 'page-2';
+    send(request.id, later
+      ? { tools: [{ name: 'late_tool', inputSchema: { type: 'object' } }] }
+      : { tools: [{ name: 'echo', inputSchema: { type: 'object' } }], nextCursor: 'page-2' });
+  } else if (request.method === 'tools/list' && mode === 'paged-loop') {
+    send(request.id, { tools: [{ name: 'echo', inputSchema: { type: 'object' } }], nextCursor: 'again' });
   } else if (request.method === 'tools/list') {
     send(request.id, { tools: ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'].map((name) => ({ name, inputSchema: { type: 'object' } })) });
     if (mode === 'crash-loop') setTimeout(() => process.exit(17), 30);

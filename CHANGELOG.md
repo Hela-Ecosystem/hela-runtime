@@ -1,3 +1,14 @@
+## [1.5.2] - 2026-12-03
+
+### Fixed
+- `hela.pipe` no longer reports `ok: true` for a step that names a tool its cell does not expose. Such a step fails as `Unknown tool: <tool> is not exposed by <cell>` before the cell is called, and `onError` applies as for any failed step. Some cells answer an unknown name with plain text rather than an error, which the pipe used to pass on as clean output (hela-mcp-ecosystem#11).
+- A `hela.pipe` step whose cell is outside the profile, will not start, or is missing from the step now fails only that step. Under `onError: "continue"` the pipe goes on and the earlier results are kept. Before, the whole call returned one error text. A step that is not an object fails the same way (RT-23).
+- The cell loader reads every `tools/list` page (`nextCursor`), so a tool on a later page is listed and callable. A cell that repeats a cursor or sends more than 64 pages fails to start with a protocol error instead of holding boot (RT-24).
+
+### Changed
+- With namespaced names (`HELA_NAMESPACE_TOOLS` not `0`), calling a cell-local name such as `palette` still fails with `-32601`. When the name is made of letters, digits, `_`, `.` and `-` and exactly one `hela_<cell>_<name>` appears in this endpoint's `tools/list`, the error now names it (`hela_phenotype_palette`), so a client can retry with the advertised name. The runtime does not dispatch to the suggested name, and names hidden from the listing are never suggested (hela-mcp-ecosystem#11).
+- Unknown tool names, whether called directly or through a pipe, are logged as `unknown-tool` events on stderr. A name made only of letters, digits, `_`, `.` and `-` (at most 100 characters) is logged as sent, so the name a client used can be read from the service journal; any other name is logged as `unknown`, and an empty or missing one as `missing`.
+
 ## [1.5.1] - 2026-12-03
 
 ### Security

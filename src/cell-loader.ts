@@ -114,18 +114,20 @@ function expectToolResult(envelope: JsonRpcEnvelope, cell: string, tool: string)
   return envelope.result;
 }
 
-function expectToolList(envelope: JsonRpcEnvelope, cell: string): ToolDescriptor[] {
+function expectToolList(envelope: JsonRpcEnvelope, cell: string): { tools: ToolDescriptor[]; nextCursor?: string } {
   if (envelope.error) throw new Error(`tools/list failed: ${JSON.stringify(envelope.error)}`);
   const result = envelope.result;
   if (result === null || typeof result !== 'object' || Array.isArray(result)) {
     throw new CellProtocolError(`Cell ${cell} answered tools/list with a ${describe(result)}`, keysOf(result));
   }
   const tools = (result as Record<string, unknown>).tools;
-  if (tools === undefined) return [];
+  const cursor = (result as Record<string, unknown>).nextCursor;
+  const nextCursor = typeof cursor === 'string' && cursor !== '' ? cursor : undefined;
+  if (tools === undefined) return { tools: [], nextCursor };
   if (!Array.isArray(tools)) {
     throw new CellProtocolError(`Cell ${cell} answered tools/list with a ${describe(tools)} tool list`, keysOf(result));
   }
-  return tools.map((tool) => {
+  return { nextCursor, tools: tools.map((tool) => {
     const record = tool as Record<string, unknown> | null;
     const schema = record?.inputSchema as Record<string, unknown> | undefined;
     if (record === null || typeof record !== 'object' || typeof record.name !== 'string' || record.name === ''
@@ -133,8 +135,11 @@ function expectToolList(envelope: JsonRpcEnvelope, cell: string): ToolDescriptor
       throw new CellProtocolError(`Cell ${cell} listed a tool without a name and an object inputSchema`, keysOf(tool));
     }
     return record as unknown as ToolDescriptor;
-  });
+  }) };
 }
+
+/** Bounds a cell's paged tools/list so a cursor loop cannot hold boot forever. */
+const MAX_TOOL_PAGES = 64;
 
 /**
  * Locate a cell's build without consulting the process working directory: installed
@@ -267,7 +272,20 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
     });
     if (initRes.error) throw new Error(`init failed: ${JSON.stringify(initRes.error)}`);
     proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-    const tools = expectToolList(await request('tools/list'), spec.id);
+    // Every page is read: a tool on a later page is as callable as one on the first.
+    const tools: ToolDescriptor[] = [];
+    const cursors = new Set<string>();
+    let page = expectToolList(await request('tools/list'), spec.id);
+    for (let pages = 1; ; pages++) {
+      tools.push(...page.tools);
+      if (!page.nextCursor) break;
+      if (cursors.has(page.nextCursor) || pages >= MAX_TOOL_PAGES) {
+        throw new CellProtocolError(`Cell ${spec.id} paged tools/list without end`, ['nextCursor']);
+      }
+      cursors.add(page.nextCursor);
+      opts.signal?.throwIfAborted();
+      page = expectToolList(await request('tools/list', { cursor: page.nextCursor }), spec.id);
+    }
     opts.signal?.throwIfAborted();
     if (ended || handle.stopReason) throw new Error(`Cell ${spec.id} stopped during boot`);
     for (const tool of tools) handle.tools.set(tool.name, tool);

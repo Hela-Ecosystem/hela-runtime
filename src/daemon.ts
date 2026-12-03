@@ -631,18 +631,39 @@ export class HelaRuntime {
     let firstError: string | undefined;
 
     for (let i = 0; i < steps.length; i++) {
-      const step = steps[i] as any;
+      const step = (steps[i] !== null && typeof steps[i] === 'object' ? steps[i] : {}) as any;
       const cellKey = step.cell;
       const toolName = step.tool;
-      if (!this.specs.has(cellKey)) {
-        return { content: [{ type: 'text', text: `Pipe failed at step ${i}: cell ${cellKey} is not in the selected profile` }], isError: true };
-      }
-      if (this.specs.has(cellKey) && !this.cells.get(cellKey)?.ready) {
+      // A cell outside the profile, or one that will not start, fails its step like any other: onError decides
+      // whether the pipe goes on, and the steps before it keep their results.
+      let unavailable: string | undefined;
+      if (typeof cellKey !== 'string' || !this.specs.has(cellKey)) {
+        unavailable = `Pipe step ${i}: cell ${String(typeof cellKey === 'string' ? cellKey : 'missing')} is not in the selected profile`;
+      } else if (!this.cells.get(cellKey)?.ready) {
         await this.ensureCell(cellKey);
       }
-      const cell = this.cells.get(cellKey);
-      if (!cell || !cell.ready) {
-        return { content: [{ type: 'text', text: `Pipe failed at step ${i}: cell ${cellKey} not ready` }], isError: true };
+      const cell = unavailable ? undefined : this.cells.get(cellKey);
+      if (!unavailable && (!cell || !cell.ready)) unavailable = `Pipe step ${i}: cell ${cellKey} not ready`;
+      if (unavailable || !cell) {
+        const message = unavailable ?? `Pipe step ${i}: cell ${cellKey} not ready`;
+        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
+        if (failedStep === null) { failedStep = i; firstError = message; }
+        if (onError === 'stop') break;
+        prev = null;
+        continue;
+      }
+
+      // A tool the cell does not expose (absent, or filtered by the profile) fails the step: the cell's own
+      // "Unknown tool" text is not an error result, so it would otherwise pass as clean output.
+      if (typeof toolName !== 'string' || !toolName || !cell.tools.has(toolName)) {
+        const named = typeof toolName === 'string' && toolName !== '';
+        const message = named ? `Unknown tool: ${toolName} is not exposed by ${cellKey}` : `Pipe step ${i} has no tool name for ${cellKey}`;
+        this.logEvent(cellKey, 'unknown-tool', false, named ? toolName : 'missing');
+        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
+        if (failedStep === null) { failedStep = i; firstError = message; }
+        if (onError === 'stop') break;
+        prev = null;
+        continue;
       }
 
       let stepArgs = step.args ? { ...step.args } : {};
@@ -757,6 +778,178 @@ export class HelaRuntime {
     };
   }
 
+  /** Exactly what `tools/list` returns; unknown-tool hints draw only from this set. */
+  private listedTools(): Tool[] {
+    const tools: Tool[] = [];
+    const seen = new Set<string>();
+
+    for (const tool of runtimeUpdateTools) {
+      seen.add(tool.name);
+      tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema });
+    }
+
+    // From booted cells
+    for (const cell of this.cells.values()) {
+      if (!this.specs.has(cell.key)) continue;
+      if (!cell.ready) continue;
+      if (this.deadCells.has(cell.key)) continue;
+      const cellShort = cell.key.replace(/^hela-/, '');
+      for (const t of cell.tools.values()) {
+        // Hide Mitosis's cell-local agent; the runtime-native tool is added below.
+        if (cell.key === 'hela-mitosis' && t.name === 'agent_run') continue;
+        const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
+        if (seen.has(exposed)) continue;
+        seen.add(exposed);
+        tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
+      }
+    }
+
+    // From cached manifest (for not-yet-booted cells)
+    for (const [cellKey, cachedTools] of Object.entries(this.cachedManifest)) {
+      if (!this.specs.has(cellKey)) continue;
+      if (this.cells.get(cellKey)?.ready) continue;
+      if (this.deadCells.has(cellKey)) continue;
+      const cellShort = cellKey.replace(/^hela-/, '');
+      for (const t of cachedTools) {
+        // Hide Mitosis's cell-local agent; the runtime-native tool is added below.
+        if (cellKey === 'hela-mitosis' && t.name === 'agent_run') continue;
+        const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
+        if (seen.has(exposed)) continue;
+        seen.add(exposed);
+        tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
+      }
+    }
+
+    // Runtime-native Needle agent. This shadows the cell-local agent_run:
+    // Mitosis can only discover its own tools, while the runtime can see
+    // every cell. The agent plans over the complete catalog and executes
+    // in-process, so it works with the bundled Needle 3 and no API key.
+    if (this.nativeAgentEnabled && this.nativeAgentReady && this.nativeAgent) {
+      const agentInputSchema = {
+        type: 'object' as const,
+        properties: {
+          task: { type: 'string', description: 'The task or objective for the agent to accomplish' },
+          maxIterations: { type: 'number', minimum: 1, maximum: 20, default: 8, description: 'Maximum decide-act-observe iterations' },
+          maxToolCalls: { type: 'number', minimum: 1, maximum: 30, default: 12, description: 'Maximum tool executions per run' },
+          maxExecutionMs: { type: 'number', minimum: 1000, maximum: 300000, default: 180000, description: 'Maximum run wall-clock time in milliseconds' },
+        },
+        required: ['task'],
+      };
+      const description = 'Runtime-native Needle agent: retrieves relevant tools from the full aggregated catalog, plans with the bundled Needle 3 model, repairs arguments against each JSON Schema, and executes cell tools in-process. No OpenRouter key required. This supersedes the cell-local Mitosis agent_run.';
+      if (!tools.find((tool) => tool.name === 'hela.agent.run')) {
+        tools.push({ name: 'hela.agent.run', description, inputSchema: agentInputSchema });
+      }
+      if (!tools.find((tool) => tool.name === 'hela.agent.plan')) {
+        tools.push({
+          name: 'hela.agent.plan',
+          description: 'Inspect the runtime-native agent plan for a task: the deterministic step plan plus the tools retrieved from the full catalog. Read-only; no tool execution.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              task: { type: 'string', description: 'The task to plan' },
+              limit: { type: 'number', minimum: 1, maximum: 20, default: 8, description: 'Maximum retrieved tools to return' },
+            },
+            required: ['task'],
+          },
+        });
+      }
+      if (!tools.find((tool) => tool.name === 'hela.catalog.list')) {
+        tools.push({
+          name: 'hela.catalog.list',
+          description: 'List the runtime\'s complete aggregated tool catalog, optionally filtered by cell or ranked by a query. Use this to verify that the runtime sees all cells.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              cell: { type: 'string', description: 'Optional cell id filter, e.g. hela-cytosol' },
+              query: { type: 'string', description: 'Optional retrieval query to rank tools' },
+              limit: { type: 'number', minimum: 1, maximum: 300, description: 'Maximum tools to return' },
+            },
+          },
+        });
+      }
+      if (!tools.find((tool) => tool.name === 'hela.catalog.search')) {
+        tools.push({
+          name: 'hela.catalog.search',
+          description: 'Rank the runtime\'s complete aggregated tool catalog against a query. Read-only; returns names, cells, scores and descriptions.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'What capability to search for' },
+              limit: { type: 'number', minimum: 1, maximum: 50, default: 10, description: 'Maximum matches' },
+            },
+            required: ['query'],
+          },
+        });
+      }
+    }
+
+    // Legacy agent host alias. When the native agent cannot run (no Needle
+    // assets, or HELA_NATIVE_AGENT=false) keep routing hela.agent.run to the
+    // Mitosis agent_run exactly as before.
+    if (!this.nativeAgentReady) {
+      const mitosisCell = this.cells.get('hela-mitosis');
+      const agentTool = this.specs.has('hela-mitosis') && !this.deadCells.has('hela-mitosis')
+        ? mitosisCell?.tools.get('agent_run') ?? this.cachedManifest['hela-mitosis']?.find((t) => t.name === 'agent_run')
+        : undefined;
+      if (agentTool && !tools.find((t) => t.name === 'hela.agent.run')) {
+        tools.push({ name: 'hela.agent.run', description: 'Run a task through the HeLa agent host (Needle).', inputSchema: (agentTool as any).inputSchema });
+      }
+    }
+
+    if (!tools.find((t) => t.name === 'hela.pipe')) {
+      tools.push({
+        name: 'hela.pipe',
+        description: 'Run a sequence of tool calls across cells in-process, piping each result to the next. Steps: [{cell, tool, args}]. Use "{{prev}}" in string args to inject the previous result. Fails closed: onError defaults to "stop", ok is false when any step failed, and a failed step is never piped onward as data.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            steps: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  cell: { type: 'string', description: 'Cell id (e.g. hela-membrane)' },
+                  tool: { type: 'string', description: 'Tool name on that cell' },
+                  args: { type: 'object', description: 'Arguments; use "{{prev}}" to inject previous result' },
+                },
+                required: ['cell', 'tool'],
+              },
+            },
+          },
+          onError: {
+            type: 'string',
+            enum: ['stop', 'continue'],
+            description: 'What to do when a step fails. Default "stop"; "continue" runs the remaining steps with {{prev}} unset.',
+            default: 'stop',
+          },
+          required: ['steps'],
+        },
+      });
+    }
+    return tools.filter((tool) => !isRuntimeToolHidden(tool.name, this.routedCell(tool.name)));
+  }
+
+  /**
+   * The refusal for a name this endpoint cannot call. With namespaced names a client may send the cell-local
+   * name ("palette"): when exactly one advertised, unhidden name is that cell tool (`hela_<cell>_palette`),
+   * the error names it. Nothing is dispatched to it; the caller must retry with the advertised name. Names
+   * outside `[A-Za-z0-9_.-]` (at most 100) are logged as `unknown` and get no hint.
+   */
+  private unknownToolMessage(name: string): string {
+    this.logEvent('__runtime__', 'unknown-tool', false, name || 'missing');
+    if (!this.namespaced || !/^[\w.-]{1,100}$/.test(name)) return `Unknown tool: ${name}`;
+    // The namespaced form is fixed, so candidates are built, not searched for. Only when one is routed is the
+    // listing built, to keep the hint to names a client can actually see.
+    const candidates = [...this.specs.keys()]
+      .map((cell) => `hela_${cell.replace(/^hela-/, '')}_${name}`)
+      .filter((exposed) => exposed !== name && this.toolToCell.has(exposed));
+    const listed = candidates.length ? new Set(this.listedTools().map((tool) => tool.name)) : new Set<string>();
+    const advertised = candidates.filter((exposed) => listed.has(exposed));
+    return advertised.length === 1
+      ? `Unknown tool: ${name}. This endpoint advertises it as ${advertised[0]}; call that name.`
+      : `Unknown tool: ${name}`;
+  }
+
   /** The cell a call by this name would reach; the native agent takes a bare `agent_run` before any cell does. */
   private routedCell(name: string): string | undefined {
     if (name === 'agent_run' && this.nativeAgentEnabled && this.nativeAgentReady) return undefined;
@@ -815,155 +1008,7 @@ export class HelaRuntime {
       };
     });
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => {
-      const tools: Tool[] = [];
-      const seen = new Set<string>();
-
-      for (const tool of runtimeUpdateTools) {
-        seen.add(tool.name);
-        tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema });
-      }
-
-      // From booted cells
-      for (const cell of this.cells.values()) {
-        if (!this.specs.has(cell.key)) continue;
-        if (!cell.ready) continue;
-        if (this.deadCells.has(cell.key)) continue;
-        const cellShort = cell.key.replace(/^hela-/, '');
-        for (const t of cell.tools.values()) {
-          // Hide Mitosis's cell-local agent; the runtime-native tool is added below.
-          if (cell.key === 'hela-mitosis' && t.name === 'agent_run') continue;
-          const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
-          if (seen.has(exposed)) continue;
-          seen.add(exposed);
-          tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
-        }
-      }
-
-      // From cached manifest (for not-yet-booted cells)
-      for (const [cellKey, cachedTools] of Object.entries(this.cachedManifest)) {
-        if (!this.specs.has(cellKey)) continue;
-        if (this.cells.get(cellKey)?.ready) continue;
-        if (this.deadCells.has(cellKey)) continue;
-        const cellShort = cellKey.replace(/^hela-/, '');
-        for (const t of cachedTools) {
-          // Hide Mitosis's cell-local agent; the runtime-native tool is added below.
-          if (cellKey === 'hela-mitosis' && t.name === 'agent_run') continue;
-          const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
-          if (seen.has(exposed)) continue;
-          seen.add(exposed);
-          tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
-        }
-      }
-
-      // Runtime-native Needle agent. This shadows the cell-local agent_run:
-      // Mitosis can only discover its own tools, while the runtime can see
-      // every cell. The agent plans over the complete catalog and executes
-      // in-process, so it works with the bundled Needle 3 and no API key.
-      if (this.nativeAgentEnabled && this.nativeAgentReady && this.nativeAgent) {
-        const agentInputSchema = {
-          type: 'object' as const,
-          properties: {
-            task: { type: 'string', description: 'The task or objective for the agent to accomplish' },
-            maxIterations: { type: 'number', minimum: 1, maximum: 20, default: 8, description: 'Maximum decide-act-observe iterations' },
-            maxToolCalls: { type: 'number', minimum: 1, maximum: 30, default: 12, description: 'Maximum tool executions per run' },
-            maxExecutionMs: { type: 'number', minimum: 1000, maximum: 300000, default: 180000, description: 'Maximum run wall-clock time in milliseconds' },
-          },
-          required: ['task'],
-        };
-        const description = 'Runtime-native Needle agent: retrieves relevant tools from the full aggregated catalog, plans with the bundled Needle 3 model, repairs arguments against each JSON Schema, and executes cell tools in-process. No OpenRouter key required. This supersedes the cell-local Mitosis agent_run.';
-        if (!tools.find((tool) => tool.name === 'hela.agent.run')) {
-          tools.push({ name: 'hela.agent.run', description, inputSchema: agentInputSchema });
-        }
-        if (!tools.find((tool) => tool.name === 'hela.agent.plan')) {
-          tools.push({
-            name: 'hela.agent.plan',
-            description: 'Inspect the runtime-native agent plan for a task: the deterministic step plan plus the tools retrieved from the full catalog. Read-only; no tool execution.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                task: { type: 'string', description: 'The task to plan' },
-                limit: { type: 'number', minimum: 1, maximum: 20, default: 8, description: 'Maximum retrieved tools to return' },
-              },
-              required: ['task'],
-            },
-          });
-        }
-        if (!tools.find((tool) => tool.name === 'hela.catalog.list')) {
-          tools.push({
-            name: 'hela.catalog.list',
-            description: 'List the runtime\'s complete aggregated tool catalog, optionally filtered by cell or ranked by a query. Use this to verify that the runtime sees all cells.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                cell: { type: 'string', description: 'Optional cell id filter, e.g. hela-cytosol' },
-                query: { type: 'string', description: 'Optional retrieval query to rank tools' },
-                limit: { type: 'number', minimum: 1, maximum: 300, description: 'Maximum tools to return' },
-              },
-            },
-          });
-        }
-        if (!tools.find((tool) => tool.name === 'hela.catalog.search')) {
-          tools.push({
-            name: 'hela.catalog.search',
-            description: 'Rank the runtime\'s complete aggregated tool catalog against a query. Read-only; returns names, cells, scores and descriptions.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'What capability to search for' },
-                limit: { type: 'number', minimum: 1, maximum: 50, default: 10, description: 'Maximum matches' },
-              },
-              required: ['query'],
-            },
-          });
-        }
-      }
-
-      // Legacy agent host alias. When the native agent cannot run (no Needle
-      // assets, or HELA_NATIVE_AGENT=false) keep routing hela.agent.run to the
-      // Mitosis agent_run exactly as before.
-      if (!this.nativeAgentReady) {
-        const mitosisCell = this.cells.get('hela-mitosis');
-        const agentTool = this.specs.has('hela-mitosis') && !this.deadCells.has('hela-mitosis')
-          ? mitosisCell?.tools.get('agent_run') ?? this.cachedManifest['hela-mitosis']?.find((t) => t.name === 'agent_run')
-          : undefined;
-        if (agentTool && !tools.find((t) => t.name === 'hela.agent.run')) {
-          tools.push({ name: 'hela.agent.run', description: 'Run a task through the HeLa agent host (Needle).', inputSchema: (agentTool as any).inputSchema });
-        }
-      }
-
-      if (!tools.find((t) => t.name === 'hela.pipe')) {
-        tools.push({
-          name: 'hela.pipe',
-          description: 'Run a sequence of tool calls across cells in-process, piping each result to the next. Steps: [{cell, tool, args}]. Use "{{prev}}" in string args to inject the previous result. Fails closed: onError defaults to "stop", ok is false when any step failed, and a failed step is never piped onward as data.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              steps: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    cell: { type: 'string', description: 'Cell id (e.g. hela-membrane)' },
-                    tool: { type: 'string', description: 'Tool name on that cell' },
-                    args: { type: 'object', description: 'Arguments; use "{{prev}}" to inject previous result' },
-                  },
-                  required: ['cell', 'tool'],
-                },
-              },
-            },
-            onError: {
-              type: 'string',
-              enum: ['stop', 'continue'],
-              description: 'What to do when a step fails. Default "stop"; "continue" runs the remaining steps with {{prev}} unset.',
-              default: 'stop',
-            },
-            required: ['steps'],
-          },
-        });
-      }
-      return { tools: tools.filter((tool) => !isRuntimeToolHidden(tool.name, this.routedCell(tool.name))) };
-    });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: this.listedTools() }));
 
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const name = req.params.name;
@@ -998,7 +1043,7 @@ export class HelaRuntime {
       const cellKey = this.toolToCell.get(name)
         ?? (name === 'hela.agent.run' && !this.nativeAgentReady && legacyAgentKnown ? 'hela-mitosis' : undefined);
       if (!cellKey || !this.specs.has(cellKey)) {
-        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
       }
       let cell = this.cells.get(cellKey);
       if ((!cell || !cell.ready) && this.specs.has(cellKey)) {
@@ -1013,7 +1058,7 @@ export class HelaRuntime {
       const targetName = name === 'hela.agent.run' && !this.nativeAgentReady
         ? 'agent_run'
         : (this.toolToReal.get(name) ?? name);
-      if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+      if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
       const timeout = name === 'hela.agent.run' && !this.nativeAgentReady
         ? this.options.agentTimeoutMs ?? 120000
         : this.options.toolTimeoutMs ?? 60000;
