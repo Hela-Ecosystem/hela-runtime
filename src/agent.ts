@@ -764,7 +764,7 @@ function extractPath(text: string): string | undefined {
 // an extension, checked after the match so an unclosed quote is scanned once), an unquoted token with a slash (URLs
 // excluded), or a filename with a known extension; its matches never overlap. BARE_NAME: well-known names, separately.
 const NAMED_PATH = new RegExp([
-  String.raw`["'\x60“‘][^"'\x60“”‘’\n]*["'\x60”’]`,
+  String.raw`(?<!\w)["'\x60“‘][^"'\x60“”‘’\n]*["'\x60”’](?!\w)`,
   String.raw`(?<![\w.~:/-])(?:~|\.{1,2})?(?:[\w.~-]*\/)+[^\s"'\x60<>()[\]“”‘’]*`,
   FILENAME_PATTERN.source,
 ].join('|'), 'gi');
@@ -795,7 +795,9 @@ function namedExistingFile(text: string, context?: AgentContext): string | undef
   const named = extractPath(text);
   if (!named || named.startsWith('~') || (!named.startsWith('/') && !context)) return undefined;
   try {
-    return fs.statSync(context ? path.resolve(context.cwd, named) : named).isFile() ? named : undefined;
+    // The path that was checked is the path that is read: "./NOTICE" means the agent's cwd, not another candidate.
+    const checked = context ? path.resolve(context.cwd, named) : named;
+    return fs.statSync(checked).isFile() ? checked : undefined;
   } catch {
     return undefined;
   }
@@ -832,7 +834,9 @@ function extractExpectedText(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted) return quoted;
   // "says Ready.Then" ends at the period: a capital after it starts a sentence, while "Node.js" or "3.12" do not.
-  const match = text.match(/(?:[Cc]ontains?|[Ss]ays?|[Rr]eads?|[Ee]xpected?|[Ee]quals?)\s+(.{2,120}?)(?:[.,;](?=\s|$|[A-Z])|$)/);
+  const keyword = text.match(/\b(?:contains?|says?|reads?|expected?|equals?)\s+/i);
+  if (!keyword) return undefined;
+  const match = text.slice(keyword.index! + keyword[0].length).match(/^(.{2,120}?)(?:[.,;](?=\s|$|[A-Z])|$)/);
   return match?.[1]?.trim();
 }
 
@@ -931,7 +935,8 @@ function plannedTool(catalog: AgentTool[], name: string): AgentTool | undefined 
 function planFor(task: string, gate: TaskGate, catalog: AgentTool[], context?: AgentContext): PlannedStep[] {
   // The same question run() asks, about the same descriptor and its hints. A tool the catalog lacks has only a name.
   const allows = (name: string) => gate.permits(plannedTool(catalog, name) ?? { realName: name });
-  return draftPlan(task, allows, context).filter((step) => allows(step.tool));
+  // A read the catalog cannot perform stays unplanned, so retrieval can offer whatever reader the profile has.
+  return draftPlan(task, allows, context).filter((step) => allows(step.tool) && (step.intent !== 'read' || plannedTool(catalog, step.tool)));
 }
 
 function draftPlan(task: string, allows: (toolName: string) => boolean, context?: AgentContext): PlannedStep[] {
@@ -992,7 +997,9 @@ function draftPlan(task: string, allows: (toolName: string) => boolean, context?
     const namesFile = extractFilename(task) !== undefined || namedExistingFile(task, context) !== undefined;
     const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|contents|version)\b/) && namesFile;
     // "Show the contents of the file /tmp/NOTICE" names a file to read, not a directory to list.
-    if (wantsList && !(wantsRead && namedExistingFile(task, context))) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
+    // "Show the contents of the file /tmp/NOTICE" reads it; "the other files next to ./NOTICE" still lists.
+    const listsSeveral = hasAny(lower, /\b(list|enumerate|files|folder|directory|dir|other|next to|beside)\b/);
+    if (wantsList && (listsSeveral || !(wantsRead && namedExistingFile(task, context)))) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
     if (wantsRead) steps.push({ intent: 'read', tool: 'read_file', description: 'read the requested file' });
     if (steps.length) return steps;
   }
@@ -1256,8 +1263,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
 /** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
 function protectsInput(task: string): boolean {
-  const spoken = straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").replace(/[()[\]]/g, ' ')
-    .split('\n').map(withoutQuoted).join('\n');
+  const spoken = withoutQuoted(straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").replace(/[()[\]]/g, ' '));
   return [...spoken.matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
@@ -1619,8 +1625,9 @@ export class NativeNeedleAgent {
         continue;
       }
       const repaired = repairArgs(chosen, generated.args, task, history, this.host.agentContext());
-      const protectedInput = overwritesProtectedInput(chosen, repaired.args, task);
-      const validation = protectedInput ? { ok: false as const, error: protectedInput } : validateArgs(chosen, repaired.args);
+      const valid = validateArgs(chosen, repaired.args);
+      const protectedInput = valid.ok ? overwritesProtectedInput(chosen, repaired.args, task) : undefined;
+      const validation = protectedInput ? { ok: false as const, error: protectedInput } : valid;
       if (!validation.ok) {
         history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
         continue;

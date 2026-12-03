@@ -176,8 +176,9 @@ for (const flavour of FLAVOURS) {
     ]);
     mkdirSync(context.cwd, { recursive: true });
     writeFileSync(path.join(context.cwd, 'NOTICE'), 'notice\n');
-    const { plan } = await run(tools, 'Show me the contents of ./NOTICE.', 'read_file');
+    const { plan, calls } = await run(tools, 'Show me the contents of ./NOTICE.', 'read_file');
     assert.deepEqual(plan, ['read_file']);
+    assert.equal(calls[0]?.args.path, path.join(context.cwd, 'NOTICE'));
   });
 }
 
@@ -222,23 +223,55 @@ for (const flavour of FLAVOURS) {
     const out = path.join(docs, `late-${flavour}.md`);
     const tools = catalogOf(flavour, [['write_file', 'Write a file.', { path: text, content: text }, ['path', 'content']]]);
     const calls = [];
+    const verdicts = [];
     const agent = new NativeNeedleAgent({
       agentCatalog: () => tools, agentContext: () => context,
       executeAgentTool: async (tool, args, permits) => {
         writeFileSync(out, 'appeared while the cell booted\n');
-        if (!permits(tool, args)) throw new Error('not permitted for this task');
+        verdicts.push(permits(tool, args));
+        if (!verdicts.at(-1)) throw new Error('not permitted for this task');
         calls.push(args);
         return { content: [{ type: 'text', text: 'done' }] };
       },
     }, { root: assetRoot, profile: null });
     agent.choose = async () => tools[0].name;
     agent.arguments = async () => ({ args: { path: out, content: 'a sufficiently detailed summary' } });
-    await agent.run({ task: `Write a summary of ${docs}/NOTICE into ${out} without modifying the original`, maxIterations: 2, maxToolCalls: 2 });
+    await agent.run({ task: `Write a summary of ${docs}/NOTICE into ${out} without modifying the original`, maxIterations: 1, maxToolCalls: 1 });
+    assert.deepEqual(verdicts, [false], 'the host was entered and the dispatch-time check refused');
     assert.deepEqual(calls, []);
   });
 }
 
-test('path counting stays linear on an unclosed quote full of slashes', () => {
+test('Proofline round 3: contractions, uppercase keywords, multiline quotes, validation order', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  assert.equal(repairArgs(write, { path: '/tmp/out.md', content: 'x' }, "Don't touch /tmp/src.md, it's the input; write /tmp/out.md", [], context).args.path, '/tmp/out.md');
+  const assertTool = toolOf('browser_assert', { type: text, target: text, expected: text });
+  assert.equal(repairArgs(assertTool, {}, 'Open https://example.com and check the headline CONTAINS Ready', [], context).args.expected, 'Ready');
+  const existing = path.join(docs, 'NOTICE');
+  assert.equal(overwritesProtectedInput(write, { path: existing }, `Overwrite ${existing} with "line one\nwithout modifying the original\nline three"`), undefined);
+});
+
+for (const flavour of FLAVOURS) {
+  test(`RT-16 (${flavour}): neighbours are listed, and a missing reader leaves the read unplanned`, async () => {
+    const both = catalogOf(flavour, [
+      ['read_file', 'Read the contents of a file.', { path: text }, ['path']],
+      ['list_directory', 'List the files in a directory.', { path: text }, ['path']],
+    ]);
+    assert.ok((await run(both, `Show the other files next to ${docs}/NOTICE`, 'list_directory')).plan.includes('list_directory'));
+    const listOnly = catalogOf(flavour, [['list_directory', 'List the files in a directory.', { path: text }, ['path']]]);
+    assert.ok(!(await run(listOnly, `Show me the contents of ${docs}/NOTICE.`, 'list_directory')).plan.includes('read_file'));
+  });
+
+  test(`protected input (${flavour}): a missing required argument is reported before the overwrite check`, async () => {
+    const tools = catalogOf(flavour, [['copy_file', 'Copy a file.', { source: text, destination: text }, ['source', 'destination']]]);
+    const task = `Copy into ${docs}/NOTICE without modifying the original`;
+    const { result } = await run(tools, task, 'copy_file', { copy_file: { destination: `${docs}/NOTICE` } });
+    assert.match(JSON.stringify(result), /missing required argument 'source'/);
+  });
+}
+
+test('path counting stays linear on an unclosed quote full of slashes'
+, () => {
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
   const started = performance.now();
   repairArgs(write, { path: '/tmp/a.txt', content: 'x' }, `Write /tmp/a.txt "${'a/'.repeat(100000)}`, [], context);
