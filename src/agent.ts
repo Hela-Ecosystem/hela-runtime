@@ -760,10 +760,11 @@ function extractPath(text: string): string | undefined {
   return match[1].slice(0, end);
 }
 
-// One pass, one alternative per kind: a quoted span (any quote, spaces kept), an unquoted token with a slash (URLs
-// excluded), a filename with a known extension, a bare well-known name. Matches never overlap, so the scan is linear.
+// Two linear passes. NAMED_PATH: a quoted span (any quote, spaces kept; it names a path only if it holds a slash or
+// an extension, checked after the match so an unclosed quote is scanned once), an unquoted token with a slash (URLs
+// excluded), or a filename with a known extension; its matches never overlap. BARE_NAME: well-known names, separately.
 const NAMED_PATH = new RegExp([
-  String.raw`["'\x60“‘][^"'\x60“”‘’\n]*(?:\/|\.[a-z0-9]{1,8})[^"'\x60“”‘’\n]*["'\x60”’]`,
+  String.raw`["'\x60“‘][^"'\x60“”‘’\n]*["'\x60”’]`,
   String.raw`(?<![\w.~:/-])(?:~|\.{1,2})?(?:[\w.~-]*\/)+[^\s"'\x60<>()[\]“”‘’]*`,
   FILENAME_PATTERN.source,
 ].join('|'), 'gi');
@@ -774,7 +775,10 @@ const BARE_NAME = /(?<![\w./-])(?:README|LICENSE|CHANGELOG|NOTICE|Dockerfile|Mak
 function namedPathCount(text: string): number {
   const seen = new Set<string>();
   for (const match of text.matchAll(BARE_NAME)) seen.add(match[0]);
-  for (const match of text.matchAll(NAMED_PATH)) seen.add(match[0].replace(/^["'\x60“‘]|["'\x60”’]$/g, '').replace(/[.,;:!?]+$/, ''));
+  for (const match of text.matchAll(NAMED_PATH)) {
+    const value = match[0].replace(/^["'\x60“‘]|["'\x60”’]$/g, '').replace(/[.,;:!?]+$/, '');
+    if (value.includes('/') || /\.[a-z0-9]{1,8}$/i.test(value)) seen.add(value);
+  }
   return seen.size;
 }
 
@@ -827,7 +831,8 @@ function extractSearchTerm(text: string): string | undefined {
 function extractExpectedText(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted) return quoted;
-  const match = text.match(/(?:contains?|says?|reads?|expected?|equals?)\s+(.{2,120}?)(?:[.,;](?=\s|$)|$)/i);
+  // "says Ready.Then" ends at the period: a capital after it starts a sentence, while "Node.js" or "3.12" do not.
+  const match = text.match(/(?:[Cc]ontains?|[Ss]ays?|[Rr]eads?|[Ee]xpected?|[Ee]quals?)\s+(.{2,120}?)(?:[.,;](?=\s|$|[A-Z])|$)/);
   return match?.[1]?.trim();
 }
 
@@ -880,7 +885,9 @@ const RUN_REQUEST = /^(?:run|execute|exec|launch|invoke)\b(?!\s+(?:is|was|are|me
  * in the task is not one (RT-12). Other tasks get a backticked or runtime-written command, or none.
  */
 function mayRunModelCommand(task: string): boolean {
-  const opening = spokenText(task).split(CLAUSE_BREAK).map((clause) => clause.trim()).find(Boolean) ?? '';
+  // A filler-only clause ("Please, run the formatter") is not the opening.
+  const opening = spokenText(task).split(CLAUSE_BREAK).map((clause) => clause.trim())
+    .find((clause) => clause.replace(LEAD_FILLER, '').trim()) ?? '';
   return /^[a-z]/i.test(opening) && RUN_REQUEST.test(opening.replace(LEAD_FILLER, '').trim());
 }
 
@@ -984,7 +991,8 @@ function draftPlan(task: string, allows: (toolName: string) => boolean, context?
     const wantsList = hasAny(lower, /\b(list|show|enumerate|what)\b/) && hasAny(lower, /\b(file|files|folder|directory|dir)\b/);
     const namesFile = extractFilename(task) !== undefined || namedExistingFile(task, context) !== undefined;
     const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|contents|version)\b/) && namesFile;
-    if (wantsList) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
+    // "Show the contents of the file /tmp/NOTICE" names a file to read, not a directory to list.
+    if (wantsList && !(wantsRead && namedExistingFile(task, context))) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
     if (wantsRead) steps.push({ intent: 'read', tool: 'read_file', description: 'read the requested file' });
     if (steps.length) return steps;
   }
@@ -1198,6 +1206,11 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       set('target', 'h1', 'headline selector');
       set('expected', expected, 'extracted expected text');
       delete args.condition;
+    } else if (typeof args.expected === 'string' && args.expected.trim() && hasAny(lower, /\b(contains?|says?|reads?|expected?|equals?)\b/)) {
+      // The task asks for a text comparison the extractor could not isolate: compare the supplied text, never just presence.
+      set('type', 'text', 'assert expected text');
+      set('target', 'h1', 'headline selector');
+      delete args.condition;
     } else {
       set('type', 'js', 'assert JavaScript condition');
       set('target', HEADLINE_CHECK, 'headline presence check');
@@ -1243,7 +1256,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
 /** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
 function protectsInput(task: string): boolean {
-  const spoken = straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").split('\n').map(withoutQuoted).join('\n');
+  const spoken = straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").replace(/[()[\]]/g, ' ')
+    .split('\n').map(withoutQuoted).join('\n');
   return [...spoken.matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
@@ -1255,15 +1269,20 @@ const OVERWRITING_KEYS: Record<string, string[]> = {
  * Which file is "the original" is grammar the runtime cannot parse safely, but it always exists already: under such a
  * ban, a call that would overwrite, delete or move an existing path is refused. A new output path is still allowed.
  */
-export function overwritesProtectedInput(tool: AgentTool, args: Record<string, unknown>, task: string): string | undefined {
-  const keys = OVERWRITING_KEYS[tool.realName];
+export function overwritesProtectedInput(tool: Pick<AgentTool, 'realName'>, args: Record<string, unknown>, task: string): string | undefined {
+  const keys = Object.hasOwn(OVERWRITING_KEYS, tool.realName) ? OVERWRITING_KEYS[tool.realName] : undefined;
   if (!keys || !protectsInput(task)) return undefined;
   for (const key of keys) {
     const value = args[key];
     if (typeof value !== 'string' || !value.trim()) continue;
     // The cell resolves a relative path from its own directory, which the runtime cannot check: refuse, do not guess.
     if (!path.isAbsolute(value)) return `${key} ${value} is relative; the task protects its original input, so give an absolute path`;
-    if (fs.existsSync(value)) return `${key} ${value} already exists and the task protects its original input`;
+    try {
+      fs.lstatSync(value);
+      return `${key} ${value} already exists and the task protects its original input`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return `${key} ${value} cannot be checked (${(error as Error).message}); the task protects its original input`;
+    }
   }
   return undefined;
 }
@@ -1633,7 +1652,9 @@ export class NativeNeedleAgent {
 
       const callStarted = Date.now();
       try {
-        const result = await this.host.executeAgentTool(chosen, repaired.args, (live, args) => gate.permits(live, args));
+        // Checked again after the cell boots, just before the call: a file can appear while it starts.
+        const result = await this.host.executeAgentTool(chosen, repaired.args,
+          (live, args) => gate.permits(live, args) && !overwritesProtectedInput(live, args, task));
         const ms = Date.now() - callStarted;
         toolCalls++;
         // Cells report failure in the payload (isError, success:false, ok:false), not by

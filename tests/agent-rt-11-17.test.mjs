@@ -1,7 +1,8 @@
 // RT-11, RT-12, RT-13, RT-16, RT-17: the agent must act on the target the task names, and must not run a command the
-// model wrote for a task it did not understand. Every case runs against a bare and a namespaced catalog.
+// model wrote for a task it did not understand. Run-loop cases use a bare and a namespaced catalog; repairArgs cases
+// call the repair directly, which sees only the cell tool name.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -187,7 +188,65 @@ test('path counting: prose words are not files, and multi-path mkdir keeps the m
   assert.equal(repairArgs(mkdir, { path: '/tmp/out' }, 'Read /tmp/in.txt then create a directory at /tmp/out', [], context).args.path, '/tmp/out');
 });
 
-test('path counting stays linear on unmatched curly quotes', () => {
+test('Proofline round 2: symlinks, own-property lookup, filler clauses, parentheses, expected text', async () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const remove = toolOf('delete_file', { path: text }, ['path']);
+  const dangling = path.join(docs, 'dangling');
+  symlinkSync(path.join(docs, 'missing-target'), dangling);
+  assert.match(overwritesProtectedInput(remove, { path: dangling }, `Clean ${docs} without modifying the original`) ?? '', /already exists/);
+  assert.equal(overwritesProtectedInput({ realName: 'constructor' }, {}, 'Do it without modifying the original'), undefined);
+  assert.equal(overwritesProtectedInput(write, { path: path.join(docs, 'NOTICE') }, `Overwrite ${docs}/NOTICE with ("done without modifying the original")`), undefined);
+  const assertTool = toolOf('browser_assert', { type: text, target: text, expected: text, condition: text });
+  assert.equal(repairArgs(assertTool, {}, 'Open https://example.com and verify the headline says Ready.Then take a screenshot', [], context).args.expected, 'Ready');
+  const long = `Open https://example.com and verify the headline says ${'word '.repeat(40)}`;
+  const kept = repairArgs(assertTool, { expected: 'Ready' }, long, [], context).args;
+  assert.deepEqual([kept.type, kept.expected], ['text', 'Ready']);
+});
+
+for (const flavour of FLAVOURS) {
+  test(`RT-12 (${flavour}): a filler-only opening clause does not hide the run order`, async () => {
+    const tools = catalogOf(flavour, [['execute_command', 'Run a shell command.', { command: text }, ['command']]]);
+    const { calls } = await run(tools, 'Please, run the formatter', 'execute_command', { execute_command: { command: 'npx prettier -w .' } });
+    assert.equal(calls[0]?.args.command, 'npx prettier -w .');
+  });
+
+  test(`RT-16 (${flavour}): the contents of a named extensionless file are read, not listed first`, async () => {
+    const tools = catalogOf(flavour, [
+      ['read_file', 'Read the contents of a file.', { path: text }, ['path']],
+      ['list_directory', 'List the files in a directory.', { path: text }, ['path']],
+    ]);
+    assert.deepEqual((await run(tools, `Show the contents of the file ${docs}/NOTICE`, 'read_file')).plan, ['read_file']);
+  });
+
+  test(`protected input (${flavour}): the dispatch-time check sees a file that appeared after validation`, async () => {
+    const out = path.join(docs, `late-${flavour}.md`);
+    const tools = catalogOf(flavour, [['write_file', 'Write a file.', { path: text, content: text }, ['path', 'content']]]);
+    const calls = [];
+    const agent = new NativeNeedleAgent({
+      agentCatalog: () => tools, agentContext: () => context,
+      executeAgentTool: async (tool, args, permits) => {
+        writeFileSync(out, 'appeared while the cell booted\n');
+        if (!permits(tool, args)) throw new Error('not permitted for this task');
+        calls.push(args);
+        return { content: [{ type: 'text', text: 'done' }] };
+      },
+    }, { root: assetRoot, profile: null });
+    agent.choose = async () => tools[0].name;
+    agent.arguments = async () => ({ args: { path: out, content: 'a sufficiently detailed summary' } });
+    await agent.run({ task: `Write a summary of ${docs}/NOTICE into ${out} without modifying the original`, maxIterations: 2, maxToolCalls: 2 });
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('path counting stays linear on an unclosed quote full of slashes', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const started = performance.now();
+  repairArgs(write, { path: '/tmp/a.txt', content: 'x' }, `Write /tmp/a.txt "${'a/'.repeat(100000)}`, [], context);
+  assert.ok(performance.now() - started < 2000, 'repair took too long');
+});
+
+test('path counting stays linear on unmatched curly quotes'
+, () => {
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
   const started = performance.now();
   repairArgs(write, { path: '/tmp/a.txt', content: 'x' }, `Write /tmp/a.txt ${'“'.repeat(200000)}`, [], context);
