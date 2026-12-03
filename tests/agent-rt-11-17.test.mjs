@@ -228,6 +228,8 @@ for (const flavour of FLAVOURS) {
       agentCatalog: () => tools, agentContext: () => context,
       executeAgentTool: async (tool, args, permits) => {
         writeFileSync(out, 'appeared while the cell booted\n');
+        // The live arguments decide, not the ones checked before boot: a fresh path passes, the appeared file does not.
+        verdicts.push(permits(tool, { ...args, path: path.join(docs, `never-${flavour}.md`) }));
         verdicts.push(permits(tool, args));
         if (!verdicts.at(-1)) throw new Error('not permitted for this task');
         calls.push(args);
@@ -237,7 +239,7 @@ for (const flavour of FLAVOURS) {
     agent.choose = async () => tools[0].name;
     agent.arguments = async () => ({ args: { path: out, content: 'a sufficiently detailed summary' } });
     await agent.run({ task: `Write a summary of ${docs}/NOTICE into ${out} without modifying the original`, maxIterations: 1, maxToolCalls: 1 });
-    assert.deepEqual(verdicts, [false], 'the host was entered and the dispatch-time check refused');
+    assert.deepEqual(verdicts, [true, false], 'the host was entered and the dispatch-time check judged the live arguments');
     assert.deepEqual(calls, []);
   });
 }
@@ -270,7 +272,31 @@ for (const flavour of FLAVOURS) {
   });
 }
 
+test('Proofline round 4: wrapped bans, command builtin, wide scope gap', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const existing = path.join(docs, 'NOTICE');
+  assert.match(overwritesProtectedInput(write, { path: existing }, `Summarise ${existing} into ${docs}/s.md without\nmodifying the original`) ?? '', /already exists/);
+  const shell = toolOf('execute_command', { command: text }, ['command']);
+  assert.equal(repairArgs(shell, { command: 'command -v node' }, 'Run a check for node', [], context).args.command, 'command -v node');
+  assert.equal(repairArgs(shell, { command: 'command' }, 'Run a check for node', [], context).args.command, undefined);
+  const mkdir = toolOf('create_directory', { path: text }, ['path']);
+  assert.equal(repairArgs(mkdir, { path: '/tmp/reports/new' }, `Create a directory under${' '.repeat(80)}/tmp/reports`, [], context).args.path, '/tmp/reports/new');
+});
+
+for (const flavour of FLAVOURS) {
+  test(`RT-16 (${flavour}): neighbour listing plans no read; terminal_cat serves a read when read_file is absent`, async () => {
+    const both = catalogOf(flavour, [
+      ['read_file', 'Read the contents of a file.', { path: text }, ['path']],
+      ['list_directory', 'List the files in a directory.', { path: text }, ['path']],
+    ]);
+    assert.deepEqual((await run(both, `Show the other files next to ${docs}/NOTICE`, 'list_directory')).plan, ['list_directory']);
+    const cat = catalogOf(flavour, [['terminal_cat', 'Print a file.', { path: text }, ['path']]]);
+    assert.deepEqual((await run(cat, `Show me the contents of ${docs}/NOTICE.`, 'terminal_cat')).plan, ['terminal_cat']);
+  });
+}
+
 test('path counting stays linear on an unclosed quote full of slashes'
+
 , () => {
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
   const started = performance.now();

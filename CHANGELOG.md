@@ -8,7 +8,7 @@
 - `create_directory` uses the path the task names, quoted or not: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11). A scope ("under /tmp/reports") keeps the model's child path.
 - `write_file` takes its path from the task only when the task names exactly one path. With several, the model's choice stands, so "Summarise /tmp/src.md into /tmp/out.md" is no longer forced onto the first file named. `delete_file`, `copy_file` and `move_file` keep the model's arguments, as before.
 - An absolute filename keeps its leading `/`: paths through hidden directories (`/home/u/.local/…/README.md`) and `/tmp/report.txt` were resolved under the workspace (RT-13). A filename prefix is no longer taken for the file (`/tmp/foo.txt.bak` is not `/tmp/foo.txt`).
-- Sentence punctuation no longer ends up in an extracted path (`…/NOTICE.`), and an existing file without an extension is read, not listed (#11, RT-16).
+- Sentence punctuation no longer ends up in an extracted path (`…/NOTICE.`), and a file without an extension named by an absolute or `./` path (`/tmp/NOTICE`, `./NOTICE`) is read, not listed (#11, RT-16). A bare `NOTICE` with no path is not detected.
 - Search and expected-text terms end at `.`, `,` or `;` only before whitespace or the end of the text, so `Node.js`, `Python 3.12` and `example.com` stay whole (#12, RT-17).
 
 ### Behaviour changes

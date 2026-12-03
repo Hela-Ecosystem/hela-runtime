@@ -787,7 +787,7 @@ const SCOPE_LEAD = /\b(?:under|inside|within|in)\s+(?:the\s+)?(?:(?:directory|fo
 /** The path named after "under", "inside", "within" or "in" delimits where to act; it is not the object itself. */
 function namesScope(text: string, value: string): boolean {
   const at = text.indexOf(value);
-  return at >= 0 && SCOPE_LEAD.test(text.slice(Math.max(0, at - 40), at));
+  return at >= 0 && SCOPE_LEAD.test(text.slice(0, at).replace(/\s+/g, ' ').slice(-60));
 }
 
 /** A path named in the task that exists as a regular file, whatever its extension ("NOTICE", "Makefile"). */
@@ -834,10 +834,12 @@ function extractExpectedText(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted) return quoted;
   // "says Ready.Then" ends at the period: a capital after it starts a sentence, while "Node.js" or "3.12" do not.
-  const keyword = text.match(/\b(?:contains?|says?|reads?|expected?|equals?)\s+/i);
-  if (!keyword) return undefined;
-  const match = text.slice(keyword.index! + keyword[0].length).match(/^(.{2,120}?)(?:[.,;](?=\s|$|[A-Z])|$)/);
-  return match?.[1]?.trim();
+  // Every comparison keyword is tried in turn: the first may sit in a clause that names no text.
+  for (const keyword of text.matchAll(/\b(?:contains?|says?|reads?|expected?|equals?)\s+/gi)) {
+    const match = text.slice(keyword.index + keyword[0].length).match(/^(.{2,120}?)(?:[.,;](?=\s|$|[A-Z])|$)/m);
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  return undefined;
 }
 
 function mentionedDirectory(text: string): string | undefined {
@@ -874,7 +876,7 @@ function shellCommandFor(task: string, modelCommand?: unknown): string | undefin
   if (fixed) return fixed.command;
   if (typeof modelCommand === 'string') {
     const value = modelCommand.trim();
-    if (value && value !== 'bash' && value !== 'sh' && !/^(check|list|run|execute|command)\b/i.test(value)
+    if (value && value !== 'bash' && value !== 'sh' && !/^(?:(?:check|list|run|execute)\b|command$)/i.test(value)
       && mayRunModelCommand(task)) return value;
   }
   return undefined;
@@ -936,7 +938,11 @@ function planFor(task: string, gate: TaskGate, catalog: AgentTool[], context?: A
   // The same question run() asks, about the same descriptor and its hints. A tool the catalog lacks has only a name.
   const allows = (name: string) => gate.permits(plannedTool(catalog, name) ?? { realName: name });
   // A read the catalog cannot perform stays unplanned, so retrieval can offer whatever reader the profile has.
-  return draftPlan(task, allows, context).filter((step) => allows(step.tool) && (step.intent !== 'read' || plannedTool(catalog, step.tool)));
+  // A read goes to whichever reader the catalog has; with none, it stays unplanned so retrieval can offer one.
+  const reader = ['read_file', 'terminal_cat'].find((name) => plannedTool(catalog, name));
+  return draftPlan(task, allows, context)
+    .flatMap((step) => (step.intent !== 'read' ? [step] : reader ? [{ ...step, tool: reader }] : []))
+    .filter((step) => allows(step.tool));
 }
 
 function draftPlan(task: string, allows: (toolName: string) => boolean, context?: AgentContext): PlannedStep[] {
@@ -994,12 +1000,13 @@ function draftPlan(task: string, allows: (toolName: string) => boolean, context?
 
   if (!browser) {
     const wantsList = hasAny(lower, /\b(list|show|enumerate|what)\b/) && hasAny(lower, /\b(file|files|folder|directory|dir)\b/);
-    const namesFile = extractFilename(task) !== undefined || namedExistingFile(task, context) !== undefined;
-    const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|contents|version)\b/) && namesFile;
-    // "Show the contents of the file /tmp/NOTICE" names a file to read, not a directory to list.
-    // "Show the contents of the file /tmp/NOTICE" reads it; "the other files next to ./NOTICE" still lists.
+    // "Show the contents of the file /tmp/NOTICE" reads it; "show the other files next to ./NOTICE" only lists, so there
+    // "show" alone is not a read. The filesystem is probed once, and only when a read is asked for.
     const listsSeveral = hasAny(lower, /\b(list|enumerate|files|folder|directory|dir|other|next to|beside)\b/);
-    if (wantsList && (listsSeveral || !(wantsRead && namedExistingFile(task, context)))) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
+    const asksRead = hasAny(lower, listsSeveral ? /\b(read|cat|view|open|content|contents)\b/ : /\b(read|cat|show|view|open|content|contents|version)\b/);
+    const existing = asksRead ? namedExistingFile(task, context) : undefined;
+    const wantsRead = asksRead && (extractFilename(task) !== undefined || existing !== undefined);
+    if (wantsList && (listsSeveral || !existing)) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
     if (wantsRead) steps.push({ intent: 'read', tool: 'read_file', description: 'read the requested file' });
     if (steps.length) return steps;
   }
@@ -1264,7 +1271,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 /** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
 function protectsInput(task: string): boolean {
   const spoken = withoutQuoted(straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").replace(/[()[\]]/g, ' '));
-  return [...spoken.matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
+  // A ban wrapped over two lines ("without\nmodifying the original") is still one ban; a blank line ends it.
+  return [...spoken.replace(/(?<!\n)\n(?!\n)/g, ' ').matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
 const OVERWRITING_KEYS: Record<string, string[]> = {
