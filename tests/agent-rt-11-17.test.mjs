@@ -151,7 +151,10 @@ test('a task protecting its original input never overwrites, deletes, moves or c
   assert.equal(overwritesProtectedInput(copy, { source: src, destination: out }, `Copy ${src} to ${out} without touching the input`), undefined);
   assert.match(overwritesProtectedInput(write, { path: 'out.md' }, task) ?? '', /relative/);
   assert.equal(overwritesProtectedInput(write, { path: src }, `Rewrite ${src}`), undefined, 'no protecting clause, not judged');
-  assert.equal(overwritesProtectedInput(write, { path: src }, `Overwrite ${src} with "done without modifying the original"`), undefined, 'quoted text is content, not a ban');
+  for (const quoted of ['"…"', '“…”', '‘…’', "'…'", '`…`']) {
+    const task = `Overwrite ${src} with ${quoted.replace('…', 'done without modifying the original')}`;
+    assert.equal(overwritesProtectedInput(write, { path: src }, task), undefined, `quoted text is content, not a ban: ${quoted}`);
+  }
 });
 
 for (const flavour of FLAVOURS) {

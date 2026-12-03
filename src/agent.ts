@@ -1243,7 +1243,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
 /** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
 function protectsInput(task: string): boolean {
-  const spoken = straightQuotes(task).replace(/[“”]/g, '"').split('\n').map(withoutQuoted).join('\n');
+  const spoken = straightQuotes(task).replace(/[“”]/g, '"').replace(/‘/g, "'").split('\n').map(withoutQuoted).join('\n');
   return [...spoken.matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
