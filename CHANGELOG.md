@@ -2,7 +2,7 @@
 
 ### Security
 - A shell command written by the model runs only when the task opens with an order to run something (`run`, `execute`, `exec`, `launch`, `invoke`, after fillers such as "please" and after English bans). A later mention, label or quotation does not count: "Explain this label: run the formatter", "Jangan run command apa pun", "Terjemahkan “run the linter”". Backticked commands and the runtime's own commands (`npm test`, `git status`, disk usage) are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
-- When a task protects its own input ("without modifying the original/source/input"), a `write_file`, `delete_file` or `move_file` call, or a `copy_file` destination, aimed at a path that already exists is refused. The original always exists, and the runtime cannot reliably tell from wording which named file it is.
+- When a task protects its own input ("without modifying the original/source/input"), a `write_file`, `delete_file` or `move_file` call, or a `copy_file` destination, aimed at a path that already exists is refused. The original always exists, and the runtime cannot reliably tell from wording which named file it is. A relative path is refused under such a ban, because the cell resolves it from its own directory, which the runtime cannot check. Quoted text in the task is content, not a ban.
 
 ### Fixed
 - `create_directory` uses the path the task names, quoted or not: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11). A scope ("under /tmp/reports") keeps the model's child path.
