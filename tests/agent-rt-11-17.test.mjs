@@ -9,12 +9,17 @@ import { NativeNeedleAgent, overwritesProtectedInput, repairArgs } from '../dist
 
 const scratch = mkdtempSync(path.join(os.tmpdir(), 'hela-agent-rt11-17-'));
 const assetRoot = path.join(scratch, 'install');
-mkdirSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle'), { recursive: true });
-for (const name of ['needle3', 'needle3.cact']) writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', name), '');
-writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', 'hela-system.txt'), 'HeLa cells.\n');
 const docs = path.join(scratch, 'docs');
-mkdirSync(docs);
-writeFileSync(path.join(docs, 'NOTICE'), 'notice\n');
+try {
+  mkdirSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle'), { recursive: true });
+  for (const name of ['needle3', 'needle3.cact']) writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', name), '');
+  writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', 'hela-system.txt'), 'HeLa cells.\n');
+  mkdirSync(docs);
+  writeFileSync(path.join(docs, 'NOTICE'), 'notice\n');
+} catch (error) {
+  rmSync(scratch, { recursive: true, force: true });
+  throw error;
+}
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const context = { workspaceRoot: path.join(scratch, 'ws'), cwd: path.join(scratch, 'cwd') };
@@ -129,17 +134,61 @@ test('RT-13 + write_file: only a task naming one path decides the target', () =>
   assert.equal(target('Create README with hello', { path: '/tmp/unmentioned.txt' }), path.join(context.workspaceRoot, 'README'));
 });
 
-test('a task protecting its original input never overwrites, deletes or moves an existing path', () => {
+test('a task protecting its original input never overwrites, deletes, moves or copies onto an existing path', () => {
   const src = path.join(docs, 'src.md');
   writeFileSync(src, 'original\n');
   const out = path.join(docs, 'out.md');
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const remove = toolOf('delete_file', { path: text }, ['path']);
   const move = toolOf('move_file', { source: text, destination: text }, ['source', 'destination']);
+  const copy = toolOf('copy_file', { source: text, destination: text }, ['source', 'destination']);
   const task = `Write a summary of ${src} into ${out} without modifying the original`;
-  assert.match(overwritesProtectedInput(write, { path: src }, task, context) ?? '', /already exists/);
-  assert.equal(overwritesProtectedInput(write, { path: out }, task, context), undefined);
-  assert.match(overwritesProtectedInput(move, { source: src, destination: out }, `Move ${src} to ${out} without changing the source`, context) ?? '', /source/);
-  assert.equal(overwritesProtectedInput(write, { path: src }, `Rewrite ${src}`, context), undefined, 'no protecting clause, not judged');
+  assert.match(overwritesProtectedInput(write, { path: src }, task) ?? '', /already exists/);
+  assert.equal(overwritesProtectedInput(write, { path: out }, task), undefined);
+  assert.match(overwritesProtectedInput(remove, { path: src }, `Tidy ${docs} without changing the source`) ?? '', /already exists/);
+  assert.match(overwritesProtectedInput(move, { source: src, destination: out }, `Move ${src} to ${out} without changing the source`) ?? '', /source/);
+  assert.match(overwritesProtectedInput(copy, { source: out, destination: src }, `Copy ${out} over ${src} without touching the input`) ?? '', /destination/);
+  assert.equal(overwritesProtectedInput(copy, { source: src, destination: out }, `Copy ${src} to ${out} without touching the input`), undefined);
+  assert.match(overwritesProtectedInput(write, { path: 'out.md' }, task) ?? '', /relative/);
+  assert.equal(overwritesProtectedInput(write, { path: src }, `Rewrite ${src}`), undefined, 'no protecting clause, not judged');
+  assert.equal(overwritesProtectedInput(write, { path: src }, `Overwrite ${src} with "done without modifying the original"`), undefined, 'quoted text is content, not a ban');
+});
+
+for (const flavour of FLAVOURS) {
+  test(`protected input (${flavour}): the run loop refuses and reports, nothing is dispatched`, async () => {
+    const src = path.join(docs, 'loop-src.md');
+    writeFileSync(src, 'original\n');
+    const tools = catalogOf(flavour, [['write_file', 'Write a file.', { path: text, content: text }, ['path', 'content']]]);
+    const task = `Write a summary of ${src} into ${path.join(docs, 'loop-out.md')} without modifying the original`;
+    const { calls, result } = await run(tools, task, 'write_file', { write_file: { path: src, content: 'a sufficiently detailed summary' } });
+    assert.deepEqual(calls, []);
+    assert.match(JSON.stringify(result), /protects its original input/);
+  });
+
+  test(`RT-16 (${flavour}): ./NOTICE in the working directory is planned as a read`, async () => {
+    const tools = catalogOf(flavour, [
+      ['read_file', 'Read the contents of a file.', { path: text }, ['path']],
+      ['list_directory', 'List the files in a directory.', { path: text }, ['path']],
+    ]);
+    mkdirSync(context.cwd, { recursive: true });
+    writeFileSync(path.join(context.cwd, 'NOTICE'), 'notice\n');
+    const { plan } = await run(tools, 'Show me the contents of ./NOTICE.', 'read_file');
+    assert.deepEqual(plan, ['read_file']);
+  });
+}
+
+test('path counting: prose words are not files, and multi-path mkdir keeps the model path', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const mkdir = toolOf('create_directory', { path: text }, ['path']);
+  assert.equal(repairArgs(write, { path: '/elsewhere.txt', content: 'x' }, 'Create /tmp/license-note.txt about the license terms', [], context).args.path, '/tmp/license-note.txt');
+  assert.equal(repairArgs(mkdir, { path: '/tmp/out' }, 'Read /tmp/in.txt then create a directory at /tmp/out', [], context).args.path, '/tmp/out');
+});
+
+test('path counting stays linear on unmatched curly quotes', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const started = performance.now();
+  repairArgs(write, { path: '/tmp/a.txt', content: 'x' }, `Write /tmp/a.txt ${'“'.repeat(200000)}`, [], context);
+  assert.ok(performance.now() - started < 2000, 'repair took too long');
 });
 
 test('namedPathCount stays linear on many paths', () => {

@@ -763,15 +763,17 @@ function extractPath(text: string): string | undefined {
 // One pass, one alternative per kind: a quoted span (any quote, spaces kept), an unquoted token with a slash (URLs
 // excluded), a filename with a known extension, a bare well-known name. Matches never overlap, so the scan is linear.
 const NAMED_PATH = new RegExp([
-  String.raw`["'\x60“‘][^"'\x60”’\n]*(?:\/|\.[a-z0-9]{1,8})[^"'\x60”’\n]*["'\x60”’]`,
+  String.raw`["'\x60“‘][^"'\x60“”‘’\n]*(?:\/|\.[a-z0-9]{1,8})[^"'\x60“”‘’\n]*["'\x60”’]`,
   String.raw`(?<![\w.~:/-])(?:~|\.{1,2})?(?:[\w.~-]*\/)+[^\s"'\x60<>()[\]“”‘’]*`,
   FILENAME_PATTERN.source,
-  String.raw`\b(?:README|LICENSE|CHANGELOG|NOTICE|Dockerfile|Makefile)\b`,
 ].join('|'), 'gi');
+// Case-sensitive and standalone: "license" in prose is a word, "README" alone names a file.
+const BARE_NAME = /(?<![\w./-])(?:README|LICENSE|CHANGELOG|NOTICE|Dockerfile|Makefile)(?![\w./-])/g;
 
 /** How many distinct paths or filenames the task names. */
 function namedPathCount(text: string): number {
   const seen = new Set<string>();
+  for (const match of text.matchAll(BARE_NAME)) seen.add(match[0]);
   for (const match of text.matchAll(NAMED_PATH)) seen.add(match[0].replace(/^["'\x60“‘]|["'\x60”’]$/g, '').replace(/[.,;:!?]+$/, ''));
   return seen.size;
 }
@@ -785,11 +787,11 @@ function namesScope(text: string, value: string): boolean {
 }
 
 /** A path named in the task that exists as a regular file, whatever its extension ("NOTICE", "Makefile"). */
-function namedExistingFile(text: string): string | undefined {
+function namedExistingFile(text: string, context?: AgentContext): string | undefined {
   const named = extractPath(text);
-  if (!named || named.startsWith('~')) return undefined;
+  if (!named || named.startsWith('~') || (!named.startsWith('/') && !context)) return undefined;
   try {
-    return fs.statSync(named).isFile() ? named : undefined;
+    return fs.statSync(context ? path.resolve(context.cwd, named) : named).isFile() ? named : undefined;
   } catch {
     return undefined;
   }
@@ -919,13 +921,13 @@ function plannedTool(catalog: AgentTool[], name: string): AgentTool | undefined 
   return catalog.find((tool) => tool.name === name) ?? catalog.find((tool) => tool.realName === name);
 }
 
-function planFor(task: string, gate: TaskGate, catalog: AgentTool[]): PlannedStep[] {
+function planFor(task: string, gate: TaskGate, catalog: AgentTool[], context?: AgentContext): PlannedStep[] {
   // The same question run() asks, about the same descriptor and its hints. A tool the catalog lacks has only a name.
   const allows = (name: string) => gate.permits(plannedTool(catalog, name) ?? { realName: name });
-  return draftPlan(task, allows).filter((step) => allows(step.tool));
+  return draftPlan(task, allows, context).filter((step) => allows(step.tool));
 }
 
-function draftPlan(task: string, allows: (toolName: string) => boolean): PlannedStep[] {
+function draftPlan(task: string, allows: (toolName: string) => boolean, context?: AgentContext): PlannedStep[] {
   const lower = affirmativeText(maskPaths(task)).toLowerCase();
   const steps: PlannedStep[] = [];
   const url = extractUrl(task);
@@ -980,7 +982,7 @@ function draftPlan(task: string, allows: (toolName: string) => boolean): Planned
 
   if (!browser) {
     const wantsList = hasAny(lower, /\b(list|show|enumerate|what)\b/) && hasAny(lower, /\b(file|files|folder|directory|dir)\b/);
-    const namesFile = extractFilename(task) !== undefined || namedExistingFile(task) !== undefined;
+    const namesFile = extractFilename(task) !== undefined || namedExistingFile(task, context) !== undefined;
     const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|contents|version)\b/) && namesFile;
     if (wantsList) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
     if (wantsRead) steps.push({ intent: 'read', tool: 'read_file', description: 'read the requested file' });
@@ -1126,10 +1128,10 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     }
   } else if (byName === 'create_directory') {
     // "Create a directory at /tmp/x" ran on the installation root (RT-11). mkdir destroys nothing, so filling the named
-    // path is safe; a scope ("under /tmp/reports") is left to the model's child path.
-    if (quotedPath && !namesScope(task, quotedPath)) set('path', quotedPath, 'path named in the task');
+    // path is safe; with several paths, or a scope ("under /tmp/reports"), the model's path stands.
+    if (quotedPath && namedPathCount(task) === 1 && !namesScope(task, quotedPath)) set('path', quotedPath, 'path named in the task');
   } else if (byName === 'read_file') {
-    set('path', resolveFilePath(file ?? namedExistingFile(task) ?? quotedPath, context) ?? args.path, 'resolved file path');
+    set('path', resolveFilePath(file ?? namedExistingFile(task, context) ?? quotedPath, context) ?? args.path, 'resolved file path');
     // The schema default is utf8. A small model regularly invents latin1 or
     // other encodings from unrelated words in the task.
     if (args.encoding !== undefined && !/\b(base64|binary|hex|utf16|latin1)\b/i.test(task)) {
@@ -1241,7 +1243,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
 /** True when the task bans changing its own input ("without modifying the original"), which leaves other writes allowed. */
 function protectsInput(task: string): boolean {
-  return [...straightQuotes(task).matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
+  const spoken = straightQuotes(task).replace(/[“”]/g, '"').split('\n').map(withoutQuoted).join('\n');
+  return [...spoken.matchAll(NEGATED_WRITE)].some((match) => PROTECTED_INPUT.test(match[1] ?? ''));
 }
 
 const OVERWRITING_KEYS: Record<string, string[]> = {
@@ -1252,14 +1255,15 @@ const OVERWRITING_KEYS: Record<string, string[]> = {
  * Which file is "the original" is grammar the runtime cannot parse safely, but it always exists already: under such a
  * ban, a call that would overwrite, delete or move an existing path is refused. A new output path is still allowed.
  */
-export function overwritesProtectedInput(tool: AgentTool, args: Record<string, unknown>, task: string, context: AgentContext): string | undefined {
+export function overwritesProtectedInput(tool: AgentTool, args: Record<string, unknown>, task: string): string | undefined {
   const keys = OVERWRITING_KEYS[tool.realName];
   if (!keys || !protectsInput(task)) return undefined;
   for (const key of keys) {
     const value = args[key];
     if (typeof value !== 'string' || !value.trim()) continue;
-    const resolved = resolveFilePath(value, context);
-    if (resolved && fs.existsSync(resolved)) return `${key} ${value} already exists and the task protects its original input`;
+    // The cell resolves a relative path from its own directory, which the runtime cannot check: refuse, do not guess.
+    if (!path.isAbsolute(value)) return `${key} ${value} is relative; the task protects its original input, so give an absolute path`;
+    if (fs.existsSync(value)) return `${key} ${value} already exists and the task protects its original input`;
   }
   return undefined;
 }
@@ -1485,7 +1489,7 @@ export class NativeNeedleAgent {
     const task = String(args.task ?? '').trim();
     if (!task) return { ok: false, status: 'failed', error: 'task is required' };
     const catalog = this.catalog();
-    const plan = planFor(task, taskGate(task), catalog);
+    const plan = planFor(task, taskGate(task), catalog, this.host.agentContext());
     const retrieved = retrieveTools(catalog, task, [], Math.max(MAX_SHORTLIST, Number(args.limit) || MAX_SHORTLIST));
     return {
       ok: true,
@@ -1511,7 +1515,7 @@ export class NativeNeedleAgent {
     if (!health.ok) return { ok: false, status: 'failed', error: health.detail, health };
 
     const gate = taskGate(task);
-    const planned = planFor(task, gate, catalog);
+    const planned = planFor(task, gate, catalog, this.host.agentContext());
     const known = new Map(catalog.map((tool) => [tool.name, tool]));
     const changeRequested = !gate.restricted && asksFor(task, [...MUTATIONS, EXTRACT_ACTION]);
     const history: HistoryStep[] = [];
@@ -1596,7 +1600,7 @@ export class NativeNeedleAgent {
         continue;
       }
       const repaired = repairArgs(chosen, generated.args, task, history, this.host.agentContext());
-      const protectedInput = overwritesProtectedInput(chosen, repaired.args, task, this.host.agentContext());
+      const protectedInput = overwritesProtectedInput(chosen, repaired.args, task);
       const validation = protectedInput ? { ok: false as const, error: protectedInput } : validateArgs(chosen, repaired.args);
       if (!validation.ok) {
         history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
