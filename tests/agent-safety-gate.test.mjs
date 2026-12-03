@@ -199,8 +199,9 @@ for (const flavour of FLAVOURS) {
         assert.deepEqual([ran, offered, plan], [[], [], []], task);
       }
     }
+    // RT-12: a model-written command needs a task that asks to run something or names its program.
     for (const ban of ['click anything', 'type anything', 'navigate anywhere', 'take a screenshot']) {
-      for (const task of [`Fix the build. Do not ${ban}.`, `Check disk usage. Do not ${ban}.`]) {
+      for (const task of [`Run make to fix the build. Do not ${ban}.`, `Check disk usage. Do not ${ban}.`]) {
         assert.equal((await run(tools, task, 'execute_command', args)).ran[0], 'execute_command', task);
       }
     }

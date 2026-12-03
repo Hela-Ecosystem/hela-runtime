@@ -723,8 +723,11 @@ function extractQuoted(text: string): string | undefined {
   return match?.[1]?.trim();
 }
 
+const FILENAME_PATTERN = /(?<![\w.\/~-])(?:~\/|\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:md|markdown|txt|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|c|cc|cpp|h|hpp|css|scss|html|xml|yaml|yml|toml|ini|cfg|conf|csv|tsv|log|db|sqlite|pdf|png|jpg|jpeg|webp|svg)\b/i;
+
 function extractFilename(text: string): string | undefined {
-  const match = text.match(/(?:[\w.-]+\/)*[\w.-]+\.(?:md|markdown|txt|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|c|cc|cpp|h|hpp|css|scss|html|xml|yaml|yml|toml|ini|cfg|conf|csv|tsv|log|db|sqlite|pdf|png|jpg|jpeg|webp|svg)\b/i);
+  // Starts at a word boundary and keeps a leading "/" or "~/": "/home/u/.local/x.md" must not become "home/u/.local/x.md".
+  const match = text.match(FILENAME_PATTERN);
   if (match?.[0]) return match[0];
   const bare = text.match(/\b(README(?:\.md)?|LICENSE|CHANGELOG(?:\.md)?|Dockerfile|Makefile)\b/);
   return bare?.[1];
@@ -750,21 +753,59 @@ function extractPath(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted && (quoted.startsWith('/') || quoted.startsWith('./') || quoted.startsWith('~/'))) return quoted;
   const match = text.match(/(?:^|\s)((?:~\/|\/|\.\/)[^\s"'<>)\]]+)/);
-  return match?.[1];
+  if (!match) return undefined;
+  // Sentence punctuation ends the path, as in replaceIfPath: "…/NOTICE." names "…/NOTICE".
+  let end = match[1].length;
+  while (end > 1 && '.,;:!?'.includes(match[1][end - 1])) end--;
+  return match[1].slice(0, end);
 }
 
+/** Every absolute path the task names, sentence punctuation trimmed. */
+function namedAbsolutePaths(text: string): string[] {
+  return [...text.matchAll(/(?:^|[\s"'`])(\/[^\s"'`<>)\]]+)/g)].map((match) => {
+    let end = match[1].length;
+    while (end > 1 && '.,;:!?'.includes(match[1][end - 1])) end--;
+    return match[1].slice(0, end);
+  });
+}
+
+/** Every distinct absolute path or filename the task names. */
+function namedTargets(text: string): string[] {
+  const filenames = [...text.matchAll(new RegExp(FILENAME_PATTERN.source, 'gi'))].map((match) => match[0]);
+  return [...new Set([...namedAbsolutePaths(text), ...filenames])];
+}
+
+/** The one target a mutating tool may be pointed at; with two or more the model's choice stands and is checked instead. */
+function soleTarget(text: string): string | undefined {
+  const targets = namedTargets(text);
+  return targets.length === 1 ? targets[0] : undefined;
+}
+
+/** A path named in the task that exists as a regular file, whatever its extension ("NOTICE", "Makefile"). */
+function namedExistingFile(text: string): string | undefined {
+  const named = extractPath(text);
+  if (!named || named.startsWith('~')) return undefined;
+  try {
+    return fs.statSync(named).isFile() ? named : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+
+// A term ends at ".", "," or ";" only before a space or the end: "Node.js", "3.12", "example.com" stay whole.
 function extractSearchTerm(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted) return quoted;
   // "recent papers on protein folding" -> "protein folding", not "recent
   // papers". Academic phrasing puts the topic after on/about.
   if (/\b(papers?|academic|arxiv|scholar|publication|research)\b/i.test(text)) {
-    const about = text.match(/\b(?:papers?|research|articles?|work|publications?)\s+(?:on|about|into)\s+(.{2,140}?)(?:\s+(?:and|then)\b|[.,;]|$)/i);
+    const about = text.match(/\b(?:papers?|research|articles?|work|publications?)\s+(?:on|about|into)\s+(.{2,140}?)(?:\s+(?:and|then)\b|[.,;](?=\s|$)|$)/i);
     if (about?.[1]) return about[1].trim().replace(/\s+/g, ' ');
   }
   const patterns = [
-    /(?:search|look up|lookup|find|google|wikipedia|research)\s+(?:for\s+)?(.{2,120}?)(?:\s+(?:and|then|on|in|at|with|using|for a|for an)\b|[.,;]|$)/i,
-    /(?:about|regarding)\s+(.{2,120}?)(?:[.,;]|$)/i,
+    /(?:search|look up|lookup|find|google|wikipedia|research)\s+(?:for\s+)?(.{2,120}?)(?:\s+(?:and|then|on|in|at|with|using|for a|for an)\b|[.,;](?=\s|$)|$)/i,
+    /(?:about|regarding)\s+(.{2,120}?)(?:[.,;](?=\s|$)|$)/i,
   ];
   for (const pattern of patterns) {
     const match = text.match(pattern);
@@ -781,7 +822,7 @@ function extractSearchTerm(text: string): string | undefined {
 function extractExpectedText(text: string): string | undefined {
   const quoted = extractQuoted(text);
   if (quoted) return quoted;
-  const match = text.match(/(?:contains?|says?|reads?|expected?|equals?)\s+(.{2,120}?)(?:[.,;]|$)/i);
+  const match = text.match(/(?:contains?|says?|reads?|expected?|equals?)\s+(.{2,120}?)(?:[.,;](?=\s|$)|$)/i);
   return match?.[1]?.trim();
 }
 
@@ -819,9 +860,21 @@ function shellCommandFor(task: string, modelCommand?: unknown): string | undefin
   if (fixed) return fixed.command;
   if (typeof modelCommand === 'string') {
     const value = modelCommand.trim();
-    if (value && value !== 'bash' && value !== 'sh' && !/^(check|list|run|execute|command)\b/i.test(value)) return value;
+    if (value && value !== 'bash' && value !== 'sh' && !/^(check|list|run|execute|command)\b/i.test(value)
+      && mayRunModelCommand(task)) return value;
   }
   return undefined;
+}
+
+const RUN_REQUEST = /\b(run|execute|exec|launch|invoke)\b/i;
+
+/**
+ * The permission gate reads English only, so it cannot be trusted to have understood a task it calls unrestricted
+ * ("Jangan ubah file apa pun, tampilkan status" let the model run `touch`). A command the model wrote runs only when
+ * the task itself asks to run something; otherwise only a backticked or runtime-written command runs (RT-12).
+ */
+function mayRunModelCommand(task: string): boolean {
+  return RUN_REQUEST.test(spokenText(task));
 }
 
 function looksLikeCssSelector(value: unknown): boolean {
@@ -922,7 +975,8 @@ function draftPlan(task: string, allows: (toolName: string) => boolean): Planned
 
   if (!browser) {
     const wantsList = hasAny(lower, /\b(list|show|enumerate|what)\b/) && hasAny(lower, /\b(file|files|folder|directory|dir)\b/);
-    const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|version)\b/) && extractFilename(task) !== undefined;
+    const namesFile = extractFilename(task) !== undefined || namedExistingFile(task) !== undefined;
+    const wantsRead = hasAny(lower, /\b(read|cat|show|view|open|content|contents|version)\b/) && namesFile;
     if (wantsList) steps.push({ intent: 'list', tool: 'list_directory', description: 'list the requested directory' });
     if (wantsRead) steps.push({ intent: 'read', tool: 'read_file', description: 'read the requested file' });
     if (steps.length) return steps;
@@ -1043,7 +1097,13 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       delete args.session;
       repairs.push('session: default shell');
     }
-    set('command', shellCommandFor(task, args.command), 'synthesized from task intent');
+    const command = shellCommandFor(task, args.command);
+    if (command !== undefined) set('command', command, 'synthesized from task intent');
+    else if (args.command !== undefined) {
+      // Fails closed: validation then reports the missing command instead of running the model's (RT-12).
+      delete args.command;
+      repairs.push('command: model-written command refused (the task does not ask to run one)');
+    }
     let workingDirectory = context.cwd;
     const mentioned = mentionedDirectory(task);
     if (mentioned) {
@@ -1059,8 +1119,12 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       delete args.fileTypes;
       repairs.push('fileTypes: invalid filter removed');
     }
+  } else if (byName === 'create_directory' || byName === 'delete_file' || byName === 'get_file_info') {
+    // The task's own path, never the model's guess: "Create a directory at /tmp/x" ran on the installation root (RT-11).
+    // With several named paths ("read /tmp/a.txt and delete /tmp/b.txt") the model's pick stands and misdirectedTarget checks it.
+    set('path', resolveFilePath(soleTarget(task), context, true) ?? args.path, 'path named in the task');
   } else if (byName === 'read_file') {
-    set('path', resolveFilePath(file ?? quotedPath, context) ?? args.path, 'resolved file path');
+    set('path', resolveFilePath(file ?? namedExistingFile(task) ?? quotedPath, context) ?? args.path, 'resolved file path');
     // The schema default is utf8. A small model regularly invents latin1 or
     // other encodings from unrelated words in the task.
     if (args.encoding !== undefined && !/\b(base64|binary|hex|utf16|latin1)\b/i.test(task)) {
@@ -1070,7 +1134,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     if (typeof args.offset !== 'number') delete args.offset;
     if (typeof args.limit !== 'number') delete args.limit;
   } else if (byName === 'write_file') {
-    set('path', resolveFilePath(file ?? quotedPath, context, true) ?? args.path, 'resolved file path');
+    // Only a sole named target is forced: "summarise /tmp/src.md into /tmp/out.md" must not write over the source.
+    set('path', resolveFilePath(soleTarget(task), context, true) ?? args.path, 'resolved file path');
     const content = typeof args.content === 'string' ? args.content.trim() : '';
     const wantsDocument = /\b(summary|notes?|report|document|readme|article|write-?up)\b/i.test(task);
     const meta = /^(absolute paths?|the content|content|current directory|workspace root|chosen tool|generate|task:)/i.test(content);
@@ -1166,6 +1231,28 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
   }
 
   return { args, repairs };
+}
+
+function normalizedPath(value: string): string {
+  const normalized = path.normalize(value);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+}
+
+/**
+ * A mutating call must land on the path the task names: one whose path arguments all point elsewhere is refused
+ * rather than reported as done (RT-11). Tools without path arguments are not judged here.
+ */
+export function misdirectedTarget(tool: AgentTool, args: Record<string, unknown>, task: string): string | undefined {
+  if (!isMutatingTool(tool.realName)) return undefined;
+  const targets = namedAbsolutePaths(task).map(normalizedPath);
+  if (!targets.length) return undefined;
+  const paths = Object.values(args).filter((value): value is string => typeof value === 'string' && /^(?:\/|~\/|\.\.?\/)/.test(value));
+  if (!paths.length) return undefined;
+  const lands = paths.some((value) => {
+    const candidate = normalizedPath(value);
+    return targets.some((target) => candidate === target || candidate.startsWith(`${target}/`));
+  });
+  return lands ? undefined : `target ${paths.join(', ')} is not a path the task names (${targets.join(', ')})`;
 }
 
 export function validateArgs(tool: AgentTool, args: Record<string, unknown>): { ok: true } | { ok: false; error: string } {
@@ -1500,7 +1587,8 @@ export class NativeNeedleAgent {
         continue;
       }
       const repaired = repairArgs(chosen, generated.args, task, history, this.host.agentContext());
-      const validation = validateArgs(chosen, repaired.args);
+      const mismatch = misdirectedTarget(chosen, repaired.args, task);
+      const validation = mismatch ? { ok: false as const, error: mismatch } : validateArgs(chosen, repaired.args);
       if (!validation.ok) {
         history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
         continue;
