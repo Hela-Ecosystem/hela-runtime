@@ -648,7 +648,9 @@ export class HelaRuntime {
       // A tool the cell does not expose (absent, or filtered by the profile) fails the step: the cell's own
       // "Unknown tool" text is not an error result, so it would otherwise pass as clean output.
       if (typeof toolName !== 'string' || !cell.tools.has(toolName)) {
-        const message = `Unknown tool: ${String(toolName)} is not exposed by ${cellKey}`;
+        const message = typeof toolName === 'string'
+          ? `Unknown tool: ${toolName} is not exposed by ${cellKey}`
+          : `Pipe step ${i} has no tool name for ${cellKey}`;
         this.logEvent(cellKey, 'unknown-tool', false, typeof toolName === 'string' ? toolName : undefined);
         results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
         if (failedStep === null) { failedStep = i; firstError = message; }
@@ -769,24 +771,25 @@ export class HelaRuntime {
     };
   }
 
-  /** The cell a call by this name would reach; the native agent takes a bare `agent_run` before any cell does. */
   /**
-   * The refusal for a name nobody advertised. With namespaced names a client may send the cell-local
-   * name ("palette"); when exactly one advertised name ends in it, the error names that one. Nothing is
-   * dispatched to it: the caller must retry with the advertised name.
+   * The refusal for a name this endpoint cannot call. With namespaced names a client may send the cell-local
+   * name ("palette"): when exactly one advertised, unhidden name is that cell tool (`hela_<cell>_palette`),
+   * the error names it. Nothing is dispatched to it; the caller must retry with the advertised name. Names
+   * outside `[A-Za-z0-9_.-]` (at most 100) are logged as `unknown` and get no hint.
    */
   private unknownToolMessage(name: string): string {
     this.logEvent('__runtime__', 'unknown-tool', false, name);
     if (!this.namespaced || !/^[\w.-]{1,100}$/.test(name)) return `Unknown tool: ${name}`;
-    const suffix = `_${name}`;
     const advertised = [...this.toolToCell.entries()]
-      .filter(([exposed, cell]) => exposed.endsWith(suffix) && this.specs.has(cell) && !isRuntimeToolHidden(exposed, cell))
+      .filter(([exposed, cell]) => exposed !== name && this.toolToReal.get(exposed) === name
+        && this.specs.has(cell) && !isRuntimeToolHidden(exposed, cell))
       .map(([exposed]) => exposed);
     return advertised.length === 1
       ? `Unknown tool: ${name}. This endpoint advertises it as ${advertised[0]}; call that name.`
       : `Unknown tool: ${name}`;
   }
 
+  /** The cell a call by this name would reach; the native agent takes a bare `agent_run` before any cell does. */
   private routedCell(name: string): string | undefined {
     if (name === 'agent_run' && this.nativeAgentEnabled && this.nativeAgentReady) return undefined;
     return this.toolToCell.get(name);
@@ -1042,7 +1045,7 @@ export class HelaRuntime {
       const targetName = name === 'hela.agent.run' && !this.nativeAgentReady
         ? 'agent_run'
         : (this.toolToReal.get(name) ?? name);
-      if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+      if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
       const timeout = name === 'hela.agent.run' && !this.nativeAgentReady
         ? this.options.agentTimeoutMs ?? 120000
         : this.options.toolTimeoutMs ?? 60000;

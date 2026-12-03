@@ -175,6 +175,25 @@ test('a pipe step naming a tool the cell does not expose fails without calling t
   assert.ok(!events(box).some((event) => event.event === 'get_current_time' || event.event === 'echo'), 'the cell must not be called');
 });
 
+test('with onError=continue an unknown tool passes nothing on, and a malformed name is a failed step', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t);
+  const body = payload(await client.callTool({
+    name: 'hela.pipe',
+    arguments: { onError: 'continue', steps: [
+      { cell: 'hela-fixture', tool: 'echo' },
+      { cell: 'hela-fixture', tool: 'nope' },
+      { cell: 'hela-fixture', tool: 'summarize', args: { text: '{{prev}}' } },
+      { cell: 'hela-fixture', tool: { toString: 'x' } },
+    ] },
+  }));
+  assert.equal(body.ok, false);
+  assert.equal(body.steps, 4);
+  assert.equal(body.failedStep, 1);
+  assert.deepEqual(JSON.parse(body.results[2].result.content[0].text), { success: true, got: null, prev: null }, 'the echo output must not skip past the failed step');
+  assert.equal(body.results[3].ok, false);
+  assert.match(body.results[3].error, /Pipe step 3 has no tool name/);
+});
+
 test('namespaced: the advertised name called directly matches an explicit-cell pipe', { timeout: 10000 }, async (t) => {
   const { client } = await connect(t, { namespaced: true });
   const listed = (await client.listTools()).tools.map((tool) => tool.name);
@@ -197,6 +216,8 @@ test('namespaced: a cell-local name is refused, names the advertised one, and is
     (error) => error.code === -32601 && /Unknown tool: summarize\. This endpoint advertises it as hela_fixture_summarize/.test(error.message),
   );
   await assert.rejects(client.callTool({ name: 'no_such_tool', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message));
+  await assert.rejects(client.callTool({ name: 'echo_suffix', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message));
+  await assert.rejects(client.callTool({ name: 'run', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message), 'agent_run ends in _run but is not the tool run');
   assert.ok(!events(box).some((event) => event.event === 'summarize'), 'a hint never dispatches');
 });
 
