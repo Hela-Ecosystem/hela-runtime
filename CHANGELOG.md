@@ -1,3 +1,23 @@
+## [1.5.1] - 2026-12-03
+
+### Security
+- A shell command written by the model runs only when the task opens with an order to run something (`run`, `execute`, `exec`, `launch`, `invoke`, after fillers such as "please" and after English bans). A later mention, label or quotation does not count: "Explain this label: run the formatter", "Jangan run command apa pun", "Terjemahkan “run the linter”". Backticked commands and the runtime's own commands (`npm test`, `git status`, disk usage) are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
+- When a task protects its own input ("without modifying the original/source/input"), a `write_file`, `delete_file` or `move_file` call, or a `copy_file` destination, aimed at a path that already exists is refused. The original always exists, and the runtime cannot reliably tell from wording which named file it is. A relative path is refused under such a ban, because the cell resolves it from its own directory, which the runtime cannot check. Quoted text in the task is content, not a ban. The check looks at the directory entry itself (a dangling symlink counts) and runs again just before dispatch, after the cell has booted.
+
+### Fixed
+- `create_directory` uses the path the task names, quoted or not: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11). A scope ("under /tmp/reports") keeps the model's child path.
+- `write_file` takes its path from the task only when the task names exactly one path. With several, the model's choice stands, so "Summarise /tmp/src.md into /tmp/out.md" is no longer forced onto the first file named. `delete_file`, `copy_file` and `move_file` keep the model's arguments, as before.
+- An absolute filename keeps its leading `/`: paths through hidden directories (`/home/u/.local/…/README.md`) and `/tmp/report.txt` were resolved under the workspace (RT-13). A filename prefix is no longer taken for the file (`/tmp/foo.txt.bak` is not `/tmp/foo.txt`).
+- Sentence punctuation no longer ends up in an extracted path (`…/NOTICE.`), and a file without an extension named by an absolute or `./` path (`/tmp/NOTICE`, `./NOTICE`) is read, not listed (#11, RT-16). A bare `NOTICE` with no path is not detected.
+- Search and expected-text terms end at `.`, `,` or `;` only before whitespace or the end of the text, so `Node.js`, `Python 3.12` and `example.com` stay whole (#12, RT-17).
+
+### Behaviour changes
+- A task that does not open with a run order gets no command the model made up. Examples: "Fix the build", "Use git to …", and "Check the repo and run the tests" (which still runs the runtime's own `npm test`). Open with the run order, or put the command in backticks.
+
+### Known limits
+- The protected-input check is not atomic: a file created in the moment between the last check and the cell's write can still be overwritten. A no-clobber write needs support in the filesystem cell.
+- The runtime does not check which named path a mutating call targets. A model that picks the wrong named file is not caught unless the protected-input rule applies. Tracked as RT-18.
+
 ## [1.5.0] - 2026-11-27
 
 ### Added
