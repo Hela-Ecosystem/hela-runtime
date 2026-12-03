@@ -631,18 +631,26 @@ export class HelaRuntime {
     let firstError: string | undefined;
 
     for (let i = 0; i < steps.length; i++) {
-      const step = steps[i] as any;
+      const step = (steps[i] !== null && typeof steps[i] === 'object' ? steps[i] : {}) as any;
       const cellKey = step.cell;
       const toolName = step.tool;
-      if (!this.specs.has(cellKey)) {
-        return { content: [{ type: 'text', text: `Pipe failed at step ${i}: cell ${cellKey} is not in the selected profile` }], isError: true };
-      }
-      if (this.specs.has(cellKey) && !this.cells.get(cellKey)?.ready) {
+      // A cell outside the profile, or one that will not start, fails its step like any other: onError decides
+      // whether the pipe goes on, and the steps before it keep their results.
+      let unavailable: string | undefined;
+      if (typeof cellKey !== 'string' || !this.specs.has(cellKey)) {
+        unavailable = `Pipe step ${i}: cell ${String(typeof cellKey === 'string' ? cellKey : 'missing')} is not in the selected profile`;
+      } else if (!this.cells.get(cellKey)?.ready) {
         await this.ensureCell(cellKey);
       }
-      const cell = this.cells.get(cellKey);
-      if (!cell || !cell.ready) {
-        return { content: [{ type: 'text', text: `Pipe failed at step ${i}: cell ${cellKey} not ready` }], isError: true };
+      const cell = unavailable ? undefined : this.cells.get(cellKey);
+      if (!unavailable && (!cell || !cell.ready)) unavailable = `Pipe step ${i}: cell ${cellKey} not ready`;
+      if (unavailable || !cell) {
+        const message = unavailable ?? `Pipe step ${i}: cell ${cellKey} not ready`;
+        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
+        if (failedStep === null) { failedStep = i; firstError = message; }
+        if (onError === 'stop') break;
+        prev = null;
+        continue;
       }
 
       // A tool the cell does not expose (absent, or filtered by the profile) fails the step: the cell's own

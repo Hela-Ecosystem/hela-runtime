@@ -11,14 +11,14 @@ import { buildDigest } from '../dist/manifest.js';
 const fixture = new URL('./fixtures/mcp-cell.mjs', import.meta.url);
 const TOOLS = ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'];
 
-function sandbox() {
+function sandbox(entry = 'normal.mjs') {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ecosystem-pipe-'));
   mkdirSync(path.join(root, 'config'));
   const id = 'hela-fixture';
   const dir = path.join(root, 'cells', id);
   mkdirSync(dir, { recursive: true });
-  copyFileSync(fixture, path.join(dir, 'normal.mjs'));
-  const spec = { id, alias: id, source: 'isolated-fixture', dir: `cells/${id}`, entry: 'normal.mjs' };
+  copyFileSync(fixture, path.join(dir, entry));
+  const spec = { id, alias: id, source: 'isolated-fixture', dir: `cells/${id}`, entry };
   writeFileSync(path.join(root, 'config', 'inventory.json'), JSON.stringify({ inventory: { [id]: spec } }));
   writeFileSync(path.join(root, 'config', 'profiles.json'), JSON.stringify({ profiles: [{ id: 'dev-workspace', name: 'Fixture', servers: [id] }] }));
   writeFileSync(path.join(root, 'config', 'tool-catalog.json'), JSON.stringify({ format: 1, cells: { [id]: {
@@ -33,8 +33,8 @@ function events(box) {
   return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
 }
 
-async function connect(t, { namespaced = false } = {}) {
-  const box = sandbox();
+async function connect(t, { namespaced = false, entry } = {}) {
+  const box = sandbox(entry);
   const rt = new HelaRuntime({ ...box, profile: 'dev-workspace', namespaced, bootTimeoutMs: 500, toolTimeoutMs: 2000, shutdownGraceMs: 80 });
   t.after(() => rt.shutdown());
   const client = new Client({ name: 'pipe-contract', version: '1.0.0' });
@@ -228,4 +228,27 @@ test('namespaced: a cell-local name is refused, names the advertised one, and is
 test('flat names: an unknown name gets no hint', { timeout: 10000 }, async (t) => {
   const { client } = await connect(t);
   await assert.rejects(client.callTool({ name: 'hela_fixture_echo', arguments: {} }), (error) => error.code === -32601 && !/advertises/.test(error.message));
+});
+
+test('a tool on a later tools/list page is loaded and callable', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t, { entry: 'paged.mjs' });
+  const body = payload(await client.callTool({ name: 'hela.pipe', arguments: { steps: [{ cell: 'hela-fixture', tool: 'late_tool' }] } }));
+  assert.equal(body.ok, true, 'the second page was read');
+  assert.deepEqual(JSON.parse(body.results[0].result.content[0].text).name, 'late_tool');
+});
+
+test('a cell that pages without end does not start, and its pipe step fails without ending the pipe', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t, { entry: 'paged-loop.mjs' });
+  const response = await client.callTool({ name: 'hela.pipe', arguments: { onError: 'continue', steps: [
+    { cell: 'hela-fixture', tool: 'echo' },
+    { cell: 'hela-elsewhere', tool: 'echo' },
+    null,
+  ] } });
+  const body = payload(response);
+  assert.equal(response.isError, true);
+  assert.equal(body.steps, 3, 'onError=continue reaches every step');
+  assert.match(body.results[0].error, /Pipe step 0: cell hela-fixture not ready/);
+  assert.match(body.results[1].error, /Pipe step 1: cell hela-elsewhere is not in the selected profile/);
+  assert.match(body.results[2].error, /Pipe step 2: cell missing is not in the selected profile/);
+  assert.equal(body.failedStep, 0);
 });
