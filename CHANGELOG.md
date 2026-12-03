@@ -1,18 +1,19 @@
 ## [1.5.1] - 2026-12-03
 
 ### Security
-- A shell command written by the model runs only when the task asks to run something (`run`, `execute`, `exec`, `launch`, `invoke`). A backticked command and the runtime's own commands are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
-- A mutating call whose path arguments all point away from every absolute path the task names is refused, not run and reported `ok` (RT-11).
+- A shell command written by the model runs only when a clause of the task opens with an order to run something (`run`, `execute`, `exec`, `launch`, `invoke`, after fillers such as "please"). A mention does not count: "explain the run subcommand", "Jangan run command apa pun", or a quoted "run the linter". Backticked commands and the runtime's own commands are unchanged. The permission gate reads English only, so a task it could not classify was treated as unrestricted: "Jangan ubah file apa pun, tampilkan status" ran the model's `touch`. Now the call fails with a missing command (RT-12).
+- `write_file`, `create_directory`, `delete_file`, `copy_file` and `move_file` act on the target the task names for each argument. The tool's verb picks the object ("delete /tmp/b.txt after reading /tmp/a.txt"), and `to`/`into`/`as`/`at` picks the destination. With one named target, that target is used. A model path outside the bound target, or outside a named scope ("under /tmp/reports"), is refused, as is a call where the task names several paths without saying which one is meant. Before, the first filename in the task was used, so "Write /tmp/out.md from /tmp/src.md" could overwrite the source (RT-11).
 
 ### Fixed
-- `create_directory`, `delete_file` and `get_file_info` take their path from the task: "Create a directory at /tmp/hela-smoke" ran on the installation root. A path is forced only when the task names exactly one target. With several, the model's pick stands and the target check applies, so "Read /tmp/a.txt and delete /tmp/b.txt" cannot delete the file it was told to read (RT-11).
-- An absolute filename keeps its leading `/`: paths through hidden directories (`/home/u/.local/…/README.md`) and `/tmp/report.txt` were resolved under the workspace (RT-13).
+- `create_directory` uses the task's path: "Create a directory at /tmp/hela-smoke" ran on the installation root (RT-11).
+- Quoted paths keep their spaces (`"/tmp/my folder"`, curly quotes included), and bare names (`README`, `LICENSE`, `NOTICE`, `Dockerfile`, `Makefile`) count as targets.
+- An absolute filename keeps its leading `/`: paths through hidden directories (`/home/u/.local/…/README.md`) and `/tmp/report.txt` were resolved under the workspace (RT-13). A filename prefix is no longer taken for the file (`/tmp/foo.txt.bak` is not `/tmp/foo.txt`).
 - Sentence punctuation no longer ends up in an extracted path (`…/NOTICE.`), and an existing file without an extension is read, not listed (#11, RT-16).
 - Search and expected-text terms end at `.`, `,` or `;` only before whitespace or the end of the text, so `Node.js`, `Python 3.12` and `example.com` stay whole (#12, RT-17).
-- `write_file` no longer overwrites the first file a task names when it names several: "Summarise /tmp/src.md into /tmp/out.md" writes `/tmp/out.md`.
 
 ### Behaviour changes
-- Tasks with no run request no longer execute a command the model made up. Examples: "Fix the build", and "Use git to …" even when the program is named. Ask to run it, or put the command in backticks.
+- Tasks that do not order a run no longer execute a command the model made up. Examples: "Fix the build", and "Use git to …" even when the program is named. Ask to run it, or put the command in backticks.
+- A mutating filesystem call is refused when the task names several paths and does not say which one is the target.
 
 ## [1.5.0] - 2026-11-27
 

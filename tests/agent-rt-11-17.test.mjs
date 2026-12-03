@@ -49,7 +49,10 @@ for (const flavour of FLAVOURS) {
     }
     // Naming the program is not consent: the ban the gate cannot read still applies.
     const gitModel = { execute_command: { command: 'git checkout -- .' } };
-    for (const task of ['Jangan ubah file apa pun, tampilkan status git', 'Use git to print the last three log entries']) {
+    for (const task of ['Jangan ubah file apa pun, tampilkan status git', 'Use git to print the last three log entries',
+      'Jangan jalankan command apa pun; terangkan arti subcommand run', 'Tampilkan dokumentasi subcommand run',
+      'No ejecutes comandos; describe la opcion run', 'Jangan run command apa pun; tampilkan bantuan', 'Run is a verb. Terangkan artinya.',
+      'Terjemahkan “run the linter”', 'Terjemahkan ("run the linter")']) {
       assert.deepEqual((await run(tools, task, 'execute_command', gitModel)).calls, [], task);
     }
   });
@@ -58,6 +61,7 @@ for (const flavour of FLAVOURS) {
     const tools = catalogOf(flavour, [['execute_command', 'Run a shell command.', { command: text }, ['command']]]);
     const cases = [
       ['Run the linter for this repo', 'npx eslint .', 'npx eslint .'],
+      ['Please run the formatter, then report', 'npx prettier -w .', 'npx prettier -w .'],
       ['Jalankan `git log --oneline -3`', 'touch /tmp/never', 'git log --oneline -3'],
     ];
     for (const [task, modelCommand, expected] of cases) {
@@ -84,27 +88,57 @@ for (const flavour of FLAVOURS) {
   });
 }
 
-test('RT-11: a mutating call aimed away from every named path is refused; a read is not judged', () => {
-  const write = toolOf('write_file', { path: text, content: text });
-  assert.match(misdirectedTarget(write, { path: '/srv/install/notes.md' }, 'Create /tmp/a.txt with hello') ?? '', /not a path the task names/);
-  assert.equal(misdirectedTarget(write, { path: '/tmp/out.md' }, 'Summarise /tmp/src.md into /tmp/out.md.'), undefined);
-  assert.equal(misdirectedTarget(write, { path: '/tmp/dir/new.md' }, 'Write a note under /tmp/dir'), undefined);
-  assert.equal(misdirectedTarget(write, { path: 'relative.md' }, 'Create /tmp/a.txt'), undefined);
-  assert.equal(misdirectedTarget(toolOf('read_file', { path: text }), { path: '/etc/hosts' }, 'Read /tmp/a.txt'), undefined);
-  assert.equal(misdirectedTarget(write, { path: '/tmp/applications' }, 'Create /tmp/app'), 'target /tmp/applications is not a path the task names (/tmp/app)');
+// Repair then guard, as the run loop does: the guard sees what would be dispatched.
+const dispatched = (tool, modelArgs, task) => {
+  const { args } = repairArgs(tool, modelArgs, task, [], context);
+  return { args, refused: misdirectedTarget(tool, args, task, context) };
+};
+
+test('RT-11: each path argument is bound to the target the task names for that role', () => {
+  const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
+  const remove = toolOf('delete_file', { path: text }, ['path']);
+  const mkdir = toolOf('create_directory', { path: text }, ['path']);
+  const copy = toolOf('copy_file', { source: text, destination: text }, ['source', 'destination']);
+  const move = toolOf('move_file', { source: text, destination: text }, ['source', 'destination']);
+  const cases = [
+    // [tool, model args, task, expected dispatched args subset]
+    [remove, { path: '/tmp/a.txt' }, 'Read /tmp/a.txt and delete /tmp/b.txt', { path: '/tmp/b.txt' }],
+    [remove, { path: '/tmp/a.txt' }, 'Delete /tmp/b.txt after reading /tmp/a.txt', { path: '/tmp/b.txt' }],
+    [remove, { path: 'unmentioned.txt' }, 'Delete /tmp/b.txt after reading /tmp/a.txt', { path: '/tmp/b.txt' }],
+    [write, { path: '/tmp/src.md', content: 'summary text here' }, 'Summarise /tmp/src.md into /tmp/out.md without modifying the original', { path: '/tmp/out.md' }],
+    [write, { path: '/tmp/src.md', content: 'hello' }, 'Write /tmp/out.md from /tmp/src.md without modifying the original', { path: '/tmp/out.md' }],
+    [write, { path: '/tmp/unmentioned.txt', content: '/tmp/in.txt' }, 'Write /tmp/out.txt based on /tmp/in.txt', { path: '/tmp/out.txt' }],
+    [write, { path: '/tmp/unmentioned.txt', content: 'hello' }, 'Create README with hello', { path: path.join(context.workspaceRoot, 'README') }],
+    [copy, { source: '/tmp/a.txt', destination: '/tmp/unmentioned.txt' }, 'Copy /tmp/a.txt to /tmp/b.txt', { source: '/tmp/a.txt', destination: '/tmp/b.txt' }],
+    [copy, { source: '/tmp/unmentioned.txt', destination: '/tmp/b.txt' }, 'Copy /tmp/a.txt to /tmp/b.txt', { source: '/tmp/a.txt', destination: '/tmp/b.txt' }],
+    [move, { source: '/tmp/b.txt', destination: '/tmp/a.txt' }, 'Move /tmp/a.txt into /tmp/archive', { source: '/tmp/a.txt', destination: '/tmp/archive' }],
+    [remove, { path: '/tmp/my folder' }, 'Delete "/tmp/my folder"', { path: '/tmp/my folder' }],
+    [remove, { path: '/tmp/my' }, 'Delete “/tmp/my report.txt”', { path: '/tmp/my report.txt' }],
+    [mkdir, { path: '/srv/install' }, 'Create a directory at /tmp/hela-smoke', { path: '/tmp/hela-smoke' }],
+    [write, { path: '/tmp/reports/new.txt', content: 'hello' }, 'Write a file under /tmp/reports', { path: '/tmp/reports/new.txt' }],
+    [mkdir, { path: '/tmp/reports/new' }, 'Create a directory under /tmp/reports', { path: '/tmp/reports/new' }],
+  ];
+  for (const [tool, modelArgs, task, expected] of cases) {
+    const { args, refused } = dispatched(tool, modelArgs, task);
+    assert.equal(refused, undefined, `${task}: ${refused}`);
+    for (const [key, value] of Object.entries(expected)) assert.equal(args[key], value, `${task} (${key})`);
+  }
 });
 
-test('RT-11: with several named paths a mutating tool keeps the model pick, never the first path', () => {
-  const remove = toolOf('delete_file', { path: text }, ['path']);
+test('RT-11: a target outside a named scope, or one the task does not pin down, is refused', () => {
   const write = toolOf('write_file', { path: text, content: text }, ['path', 'content']);
-  const del = 'Read /tmp/a.txt and delete /tmp/b.txt';
-  assert.equal(repairArgs(remove, { path: '/tmp/b.txt' }, del, [], context).args.path, '/tmp/b.txt');
-  const summary = 'Summarise /tmp/src.md into /tmp/out.md without modifying the original';
-  assert.equal(repairArgs(write, { path: '/tmp/out.md', content: 'summary of the source' }, summary, [], context).args.path, '/tmp/out.md');
-  // A model pick outside the named paths is refused, not redirected.
-  const stray = repairArgs(remove, { path: '/srv/data' }, del, [], context).args;
-  assert.match(misdirectedTarget(remove, stray, del) ?? '', /not a path the task names/);
-  assert.equal(repairArgs(remove, { path: '/srv/data' }, 'Delete /tmp/b.txt', [], context).args.path, '/tmp/b.txt');
+  const remove = toolOf('delete_file', { path: text }, ['path']);
+  assert.match(dispatched(write, { path: '/etc/passwd', content: 'x' }, 'Write a file under /tmp/reports').refused ?? '', /not the path the task names/);
+  assert.match(dispatched(remove, { path: '/tmp/a.txt' }, 'Tidy /tmp/a.txt and /tmp/b.txt').refused ?? '', /cannot tell which named path/);
+  // No named target: nothing to bind, the model's path stands as before.
+  assert.equal(dispatched(write, { path: 'notes.md', content: 'x' }, 'Write a short summary file').refused, undefined);
+  // Mentions are not targets for tools without a role: memory_edit is not judged here.
+  assert.equal(misdirectedTarget(toolOf('memory_edit', { action: text }), { action: 'add_observations' }, 'Remember /tmp/a.txt', context), undefined);
+});
+
+test('RT-11: a filename prefix is not a filename ("/tmp/foo.txt.bak")', () => {
+  const read = toolOf('read_file', { path: text }, ['path']);
+  assert.equal(repairArgs(read, {}, 'Read /tmp/foo.txt.bak', [], context).args.path, '/tmp/foo.txt.bak');
 });
 
 test('RT-13: an absolute path through hidden directories stays absolute', () => {

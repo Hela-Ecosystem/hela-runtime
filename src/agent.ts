@@ -723,7 +723,7 @@ function extractQuoted(text: string): string | undefined {
   return match?.[1]?.trim();
 }
 
-const FILENAME_PATTERN = /(?<![\w.\/~-])(?:~\/|\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:md|markdown|txt|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|c|cc|cpp|h|hpp|css|scss|html|xml|yaml|yml|toml|ini|cfg|conf|csv|tsv|log|db|sqlite|pdf|png|jpg|jpeg|webp|svg)\b/i;
+const FILENAME_PATTERN = /(?<![\w.\/~-])(?:~\/|\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:md|markdown|txt|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|c|cc|cpp|h|hpp|css|scss|html|xml|yaml|yml|toml|ini|cfg|conf|csv|tsv|log|db|sqlite|pdf|png|jpg|jpeg|webp|svg)(?![\w-]|\.\w)/i;
 
 function extractFilename(text: string): string | undefined {
   // Starts at a word boundary and keeps a leading "/" or "~/": "/home/u/.local/x.md" must not become "home/u/.local/x.md".
@@ -760,24 +760,58 @@ function extractPath(text: string): string | undefined {
   return match[1].slice(0, end);
 }
 
-/** Every absolute path the task names, sentence punctuation trimmed. */
-function namedAbsolutePaths(text: string): string[] {
-  return [...text.matchAll(/(?:^|[\s"'`])(\/[^\s"'`<>)\]]+)/g)].map((match) => {
-    let end = match[1].length;
-    while (end > 1 && '.,;:!?'.includes(match[1][end - 1])) end--;
-    return match[1].slice(0, end);
-  });
+interface NamedTarget { value: string; start: number; end: number; scope: boolean }
+
+// A quoted path keeps its spaces; backticks are commands, not paths.
+const QUOTED_TARGET = /["'“‘]((?:~\/|\.{1,2}\/|\/)[^"'”’\n]+|[^"'”’\s/]+\.[a-z0-9]{1,8})["'”’]/gi;
+const UNQUOTED_PATH = /(?<![\w.~:/-])(?:~\/|\.{1,2}\/|\/)[^\s"'`<>()[\]“”‘’]+/g;
+const BARE_NAME = /\b(?:README(?:\.md)?|LICENSE|CHANGELOG(?:\.md)?|NOTICE|Dockerfile|Makefile)\b/g;
+const SCOPE_LEAD = /\b(?:under|inside|within|in)\s+(?:the\s+)?(?:(?:directory|folder|dir)\s+)?$/i;
+
+/** Every path or filename the task names, in order: quoted ones whole, unquoted ones without sentence punctuation. */
+function namedTargets(text: string): NamedTarget[] {
+  const found: NamedTarget[] = [];
+  const add = (value: string, start: number, end: number): void => {
+    if (!value || found.some((target) => start < target.end && end > target.start)) return;
+    found.push({ value, start, end, scope: SCOPE_LEAD.test(text.slice(Math.max(0, start - 40), start)) });
+  };
+  for (const match of text.matchAll(QUOTED_TARGET)) add(match[1], match.index, match.index + match[0].length);
+  for (const pattern of [UNQUOTED_PATH, new RegExp(FILENAME_PATTERN.source, 'gi'), BARE_NAME]) {
+    for (const match of text.matchAll(pattern)) {
+      let end = match[0].length;
+      while (end > 1 && '.,;:!?'.includes(match[0][end - 1])) end--;
+      add(match[0].slice(0, end), match.index, match.index + end);
+    }
+  }
+  return found.sort((a, b) => a.start - b.start);
 }
 
-/** Every distinct absolute path or filename the task names. */
-function namedTargets(text: string): string[] {
-  const filenames = [...text.matchAll(new RegExp(FILENAME_PATTERN.source, 'gi'))].map((match) => match[0]);
-  return [...new Set([...namedAbsolutePaths(text), ...filenames])];
-}
+/** Which named target each path argument of a mutating tool must be: verbs pick the object, "to"/"into" the destination. */
+const TARGET_ROLES: Record<string, Array<{ key: string; destination: boolean; verbs: RegExp }>> = {
+  write_file: [{ key: 'path', destination: true, verbs: /\b(?:write|create|save|make|append|edit|overwrite|update|generate)\b/gi }],
+  create_directory: [{ key: 'path', destination: true, verbs: /\b(?:create|make|mkdir|add)\b/gi }],
+  delete_file: [{ key: 'path', destination: false, verbs: /\b(?:delete|remove|erase|rm|unlink)\b/gi }],
+  copy_file: [
+    { key: 'source', destination: false, verbs: /\b(?:copy|duplicate|cp)\b/gi },
+    { key: 'destination', destination: true, verbs: /(?!)/g },
+  ],
+  move_file: [
+    { key: 'source', destination: false, verbs: /\b(?:move|rename|mv)\b/gi },
+    { key: 'destination', destination: true, verbs: /(?!)/g },
+  ],
+};
+const DESTINATION_LEAD = /\b(?:to|into|as|at)\s+(?:the\s+)?(?:(?:file|directory|folder|dir|path)\s+)?$/i;
 
-/** The one target a mutating tool may be pointed at; with two or more the model's choice stands and is checked instead. */
-function soleTarget(text: string): string | undefined {
-  const targets = namedTargets(text);
+/** The named target a role refers to, or undefined when the task does not say which one. */
+function boundTarget(text: string, targets: NamedTarget[], role: { destination: boolean; verbs: RegExp }): NamedTarget | undefined {
+  if (role.destination) {
+    const destination = targets.find((target) => DESTINATION_LEAD.test(text.slice(Math.max(0, target.start - 40), target.start)));
+    if (destination) return destination;
+  }
+  for (const verb of text.matchAll(role.verbs)) {
+    const next = targets.find((target) => target.start >= verb.index + verb[0].length);
+    if (next && !(role.destination === false && DESTINATION_LEAD.test(text.slice(Math.max(0, next.start - 40), next.start)))) return next;
+  }
   return targets.length === 1 ? targets[0] : undefined;
 }
 
@@ -866,15 +900,15 @@ function shellCommandFor(task: string, modelCommand?: unknown): string | undefin
   return undefined;
 }
 
-const RUN_REQUEST = /\b(run|execute|exec|launch|invoke)\b/i;
+const RUN_REQUEST = /^(?:run|execute|exec|launch|invoke)\b(?!\s+(?:is|was|are|means?)\b)/i;
 
 /**
  * The permission gate reads English only, so it cannot be trusted to have understood a task it calls unrestricted
- * ("Jangan ubah file apa pun, tampilkan status" let the model run `touch`). A command the model wrote runs only when
- * the task itself asks to run something; otherwise only a backticked or runtime-written command runs (RT-12).
+ * ("Jangan ubah file apa pun, tampilkan status" let the model run `touch`). A command the model wrote runs only when a
+ * clause of the task opens with an order to run something; a mention ("explain the run subcommand") is not one (RT-12).
  */
 function mayRunModelCommand(task: string): boolean {
-  return RUN_REQUEST.test(spokenText(task));
+  return spokenText(task).split(CLAUSE_BREAK).some((clause) => RUN_REQUEST.test(clause.replace(LEAD_FILLER, '').trim()));
 }
 
 function looksLikeCssSelector(value: unknown): boolean {
@@ -1119,10 +1153,10 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       delete args.fileTypes;
       repairs.push('fileTypes: invalid filter removed');
     }
-  } else if (byName === 'create_directory' || byName === 'delete_file' || byName === 'get_file_info') {
-    // The task's own path, never the model's guess: "Create a directory at /tmp/x" ran on the installation root (RT-11).
-    // With several named paths ("read /tmp/a.txt and delete /tmp/b.txt") the model's pick stands and misdirectedTarget checks it.
-    set('path', resolveFilePath(soleTarget(task), context, true) ?? args.path, 'path named in the task');
+  } else if (byName === 'get_file_info') {
+    set('path', resolveFilePath(quotedPath ?? file, context) ?? args.path, 'path named in the task');
+  } else if (byName === 'create_directory' || byName === 'delete_file' || byName === 'copy_file' || byName === 'move_file') {
+    bindTargets(byName, args, task, context, set);
   } else if (byName === 'read_file') {
     set('path', resolveFilePath(file ?? namedExistingFile(task) ?? quotedPath, context) ?? args.path, 'resolved file path');
     // The schema default is utf8. A small model regularly invents latin1 or
@@ -1134,8 +1168,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     if (typeof args.offset !== 'number') delete args.offset;
     if (typeof args.limit !== 'number') delete args.limit;
   } else if (byName === 'write_file') {
-    // Only a sole named target is forced: "summarise /tmp/src.md into /tmp/out.md" must not write over the source.
-    set('path', resolveFilePath(soleTarget(task), context, true) ?? args.path, 'resolved file path');
+    bindTargets(byName, args, task, context, set);
     const content = typeof args.content === 'string' ? args.content.trim() : '';
     const wantsDocument = /\b(summary|notes?|report|document|readme|article|write-?up)\b/i.test(task);
     const meta = /^(absolute paths?|the content|content|current directory|workspace root|chosen tool|generate|task:)/i.test(content);
@@ -1239,20 +1272,37 @@ function normalizedPath(value: string): string {
 }
 
 /**
- * A mutating call must land on the path the task names: one whose path arguments all point elsewhere is refused
- * rather than reported as done (RT-11). Tools without path arguments are not judged here.
+ * The task's own target, never the model's guess: "Create a directory at /tmp/x" ran on the installation root (RT-11).
+ * A scope ("under /tmp/reports") keeps the model's child path for misdirectedTarget to check.
  */
-export function misdirectedTarget(tool: AgentTool, args: Record<string, unknown>, task: string): string | undefined {
-  if (!isMutatingTool(tool.realName)) return undefined;
-  const targets = namedAbsolutePaths(task).map(normalizedPath);
-  if (!targets.length) return undefined;
-  const paths = Object.values(args).filter((value): value is string => typeof value === 'string' && /^(?:\/|~\/|\.\.?\/)/.test(value));
-  if (!paths.length) return undefined;
-  const lands = paths.some((value) => {
-    const candidate = normalizedPath(value);
-    return targets.some((target) => candidate === target || candidate.startsWith(`${target}/`));
-  });
-  return lands ? undefined : `target ${paths.join(', ')} is not a path the task names (${targets.join(', ')})`;
+function bindTargets(toolName: string, args: Record<string, unknown>, task: string, context: AgentContext, set: (key: string, value: unknown, reason: string) => void): void {
+  const targets = namedTargets(task);
+  for (const role of TARGET_ROLES[toolName] ?? []) {
+    const bound = boundTarget(task, targets, role);
+    if (bound && !bound.scope) set(role.key, resolveFilePath(bound.value, context, true), 'path named in the task');
+  }
+}
+
+/**
+ * Every path argument of a mutating filesystem tool must be the target the task names for that role, or inside a
+ * named scope. A call the task does not pin down is refused rather than run and reported as done (RT-11).
+ */
+export function misdirectedTarget(tool: AgentTool, args: Record<string, unknown>, task: string, context: AgentContext): string | undefined {
+  const roles = TARGET_ROLES[tool.realName];
+  const targets = namedTargets(task);
+  if (!roles || !targets.length) return undefined;
+  for (const role of roles) {
+    const value = args[role.key];
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const bound = boundTarget(task, targets, role);
+    if (!bound) return `cannot tell which named path '${role.key}' should be (${targets.map((target) => target.value).join(', ')})`;
+    const expected = normalizedPath(resolveFilePath(bound.value, context, true) ?? bound.value);
+    const actual = normalizedPath(resolveFilePath(value, context, true) ?? value);
+    if (actual !== expected && !(bound.scope && actual.startsWith(`${expected}/`))) {
+      return `${role.key} ${value} is not the path the task names (${bound.value})`;
+    }
+  }
+  return undefined;
 }
 
 export function validateArgs(tool: AgentTool, args: Record<string, unknown>): { ok: true } | { ok: false; error: string } {
@@ -1587,7 +1637,7 @@ export class NativeNeedleAgent {
         continue;
       }
       const repaired = repairArgs(chosen, generated.args, task, history, this.host.agentContext());
-      const mismatch = misdirectedTarget(chosen, repaired.args, task);
+      const mismatch = misdirectedTarget(chosen, repaired.args, task, this.host.agentContext());
       const validation = mismatch ? { ok: false as const, error: mismatch } : validateArgs(chosen, repaired.args);
       if (!validation.ok) {
         history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
