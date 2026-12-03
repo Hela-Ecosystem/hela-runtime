@@ -184,14 +184,16 @@ test('with onError=continue an unknown tool passes nothing on, and a malformed n
       { cell: 'hela-fixture', tool: 'nope' },
       { cell: 'hela-fixture', tool: 'summarize', args: { text: '{{prev}}' } },
       { cell: 'hela-fixture', tool: { toString: 'x' } },
+      { cell: 'hela-fixture', tool: '' },
     ] },
   }));
   assert.equal(body.ok, false);
-  assert.equal(body.steps, 4);
+  assert.equal(body.steps, 5);
   assert.equal(body.failedStep, 1);
   assert.deepEqual(JSON.parse(body.results[2].result.content[0].text), { success: true, got: null, prev: null }, 'the echo output must not skip past the failed step');
   assert.equal(body.results[3].ok, false);
   assert.match(body.results[3].error, /Pipe step 3 has no tool name/);
+  assert.match(body.results[4].error, /Pipe step 4 has no tool name/);
 });
 
 test('namespaced: the advertised name called directly matches an explicit-cell pipe', { timeout: 10000 }, async (t) => {
