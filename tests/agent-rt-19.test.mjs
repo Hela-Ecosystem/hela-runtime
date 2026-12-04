@@ -25,10 +25,10 @@ const MEMORY_SCHEMA = {
   action: { type: 'string', enum: ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'] },
   entities: array, relations: array, observations: array, entityNames: array, deletions: array,
 };
-const catalogFor = (flavour) => [{
+const catalogFor = (flavour, required = ['action']) => [{
   name: flavour === 'bare' ? 'memory_edit' : 'hela_genome_memory_edit', cell: 'hela-genome', realName: 'memory_edit',
   description: 'Store or delete knowledge-graph entities, relations and observations.',
-  inputSchema: { type: 'object', properties: MEMORY_SCHEMA, required: ['action'] },
+  inputSchema: { type: 'object', properties: MEMORY_SCHEMA, required },
 }];
 
 async function run(tools, task, args, { fail = false } = {}) {
@@ -70,17 +70,30 @@ for (const flavour of ['bare', 'namespaced']) {
     assert.ok(step.repairs.some((note) => /synthesized memory observation/.test(note)));
   });
 
+  test(`RT-19 (${flavour}): validation and permission refusals keep their repairs in the history`, async () => {
+    const rejected = await run(catalogFor(flavour, ['action', 'entities']), 'Remember that the build is green', { action: 'delete_entities', entityNames: ['project:x'] });
+    assert.deepEqual(rejected.calls, []);
+    const invalid = rejected.result.history.find((entry) => !entry.ok);
+    assert.match(invalid.error, /entities/);
+    assert.ok(invalid.repairs.some((note) => /memory deletion not requested/.test(note)), 'validation failure');
+    const refused = await run(catalogFor(flavour), 'Delete the entity project:old-notes', { action: 'delete_entities', entityNames: ['project:other'] });
+    assert.deepEqual(refused.calls, []);
+    assert.ok(refused.result.history.some((entry) => entry.error === 'not permitted for this task'));
+  });
+
   test(`RT-19 (${flavour}): a file task never turns a stray deletion into a memory note`, async () => {
     for (const task of ['Create the file /tmp/out.md with a summary', 'Create /tmp/notes.md describing what we keep in memory',
-      'Write a guide to storing notes in memory to /tmp/guide.md']) {
+      'Write a guide to storing notes in memory to /tmp/guide.md', 'Write a guide to storing notes in memory',
+      'Save the summary in memory and in a file']) {
       const { calls } = await run(catalogFor(flavour), task, { action: 'delete_entities', entityNames: ['project:x'] });
       assert.deepEqual(calls, [], task);
     }
   });
 
-  test(`RT-19 (${flavour}): a non-string action is refused, never rewritten`, async () => {
-    const { calls } = await run(catalogFor(flavour), 'Remember that project:x is archived', { action: ['delete_entities'], entityNames: ['project:x'] });
+  test(`RT-19 (${flavour}): a non-string action is refused, never coerced or rewritten`, async () => {
+    const { calls, result } = await run(catalogFor(flavour), 'Remember that project:x is archived', { action: ['delete_entities'], entityNames: ['project:x'] });
     assert.deepEqual(calls, []);
+    assert.ok(!result.history.some((entry) => entry.repairs?.some((note) => /^action:/.test(note))), 'no action repair is reported');
   });
 
   test(`RT-19 (${flavour}): a named deletion runs; an unnamed target never does`, async () => {

@@ -634,8 +634,6 @@ const MEMORY_DELETES = new Set(['delete_entities', 'delete_observations', 'delet
 /** "Forget X" asks the memory graph for a deletion; it stays out of DELETE_ACTION, which also governs file tools. */
 const MEMORY_FORGET = /\bforget\b/i;
 const MEMORY_RECALL = /^(?:remember|memori[sz]e|keep in mind)\b/i;
-const STORE_LEAD = /^(?:store|save|record|note|add|put|write|keep)\b/i;
-const NAMES_MEMORY = /\b(?:memory|knowledge\s+graph)\b/i;
 
 /** The task's clauses with bans and quotes removed and fillers ("please", "now") trimmed from each opening. */
 function openingClauses(task: string): string[] {
@@ -647,9 +645,12 @@ function requestsMemoryDelete(task: string): boolean {
   return openingClauses(task).some((clause) => clause.match(DELETE_ACTION.request)?.index === 0 || clause.match(MEMORY_FORGET)?.index === 0);
 }
 
-/** A clause tells the memory to keep something: "Remember …", or "Store/Save/Note … in memory". */
+/**
+ * A clause tells the memory to keep something: "Remember …", "Memorize …", "Keep in mind …". "Write … in memory"
+ * is not enough, since memory may be only the subject of a file.
+ */
 function requestsMemoryStore(task: string): boolean {
-  return openingClauses(task).some((clause) => MEMORY_RECALL.test(clause) || (STORE_LEAD.test(clause) && NAMES_MEMORY.test(clause)));
+  return openingClauses(task).some((clause) => MEMORY_RECALL.test(clause));
 }
 
 /** Curly quotes and case aside, so a name copied from the task still matches it. */
@@ -1168,6 +1169,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
   const properties = schemaProperties(tool);
   for (const [key, value] of Object.entries(args)) {
+    // A memory action must arrive as a string: coercing it could turn ['delete_entities'] into a deletion (RT-19).
+    if (tool.realName === 'memory_edit' && key === 'action') continue;
     const coerced = coerceType(value, properties[key]?.type);
     if (coerced !== value) {
       args[key] = coerced;
@@ -1317,11 +1320,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
   } else if (byName === 'memory_edit') {
     const actions = ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'];
     // A deletion the task never asked for becomes the note it did ask for ("Remember that …"); the gate refuses the rest.
-    // An action the model sent as a non-string is restored after type coercion, so the gate refuses it.
-    if (generated?.action !== undefined && typeof generated.action !== 'string') {
-      args.action = generated.action;
-      return { args, repairs };
-    }
+    // An action the model sent as a non-string is left as it is (it was not coerced), so the gate refuses it.
+    if (args.action !== undefined && typeof args.action !== 'string') return { args, repairs };
     const unaskedDelete = isMemoryDelete(args.action) && !requestsMemoryDelete(task);
     if (unaskedDelete && requestsMemoryStore(task)) {
       for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
@@ -1736,7 +1736,7 @@ export class NativeNeedleAgent {
       // The only way to a cell: whatever planning or the model chose, the gate sees the final arguments. The host
       // asks it again about the live descriptor, which can differ from the cached one the catalog was built from.
       const block = (): void => {
-        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'not permitted for this task', ms: 0 });
+        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'not permitted for this task', ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}), ms: 0 });
         lastCallOk = false;
         decision = `blocked by the permission gate (${chosen.name})`;
       };
