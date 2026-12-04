@@ -633,8 +633,29 @@ type TaskGate = ReturnType<typeof taskGate>;
 const MEMORY_DELETES = new Set(['delete_entities', 'delete_observations', 'delete_relations']);
 /** "Forget X" asks the memory graph for a deletion; it stays out of DELETE_ACTION, which also governs file tools. */
 const MEMORY_FORGET = /\bforget\b/i;
-/** Only a task that asks the memory itself to keep something may have a stray deletion turned into a note. */
-const MEMORY_STORE = /\b(?:remember|memori[sz]e|keep in mind)\b|\b(?:in|to|into)\s+(?:the\s+|project\s+)?(?:memory|knowledge\s+graph)\b/i;
+const MEMORY_RECALL = /^(?:remember|memori[sz]e|keep in mind)\b/i;
+const STORE_LEAD = /^(?:store|save|record|note|add|put|write|keep)\b/i;
+const NAMES_MEMORY = /\b(?:memory|knowledge\s+graph)\b/i;
+
+/** The task's clauses with bans and quotes removed and fillers ("please", "now") trimmed from each opening. */
+function openingClauses(task: string): string[] {
+  return spokenText(task).split(CLAUSE_BREAK).map((clause) => clause.replace(LEAD_FILLER, '').trim()).filter(Boolean);
+}
+
+/** A clause orders a deletion ("Delete …", "Please forget …"); a deletion word inside a description does not. */
+function requestsMemoryDelete(task: string): boolean {
+  return openingClauses(task).some((clause) => clause.match(DELETE_ACTION.request)?.index === 0 || clause.match(MEMORY_FORGET)?.index === 0);
+}
+
+/** A clause tells the memory to keep something: "Remember …", or "Store/Save/Note … in memory". */
+function requestsMemoryStore(task: string): boolean {
+  return openingClauses(task).some((clause) => MEMORY_RECALL.test(clause) || (STORE_LEAD.test(clause) && NAMES_MEMORY.test(clause)));
+}
+
+/** Curly quotes and case aside, so a name copied from the task still matches it. */
+function plainQuotes(text: string): string {
+  return straightQuotes(text).replace(/[“”]/g, '"').replace(/‘/g, "'");
+}
 
 function isMemoryDelete(action: unknown): boolean {
   return typeof action === 'string' && MEMORY_DELETES.has(action);
@@ -646,7 +667,7 @@ function regexEscape(text: string): string {
 
 /** True when the task names this entity: the whole name, not a prefix of a longer one (`project:hela` vs `project:hela-dev`). */
 function namesEntity(task: string, name: string): boolean {
-  return new RegExp(`(?<![\\w:-])${regexEscape(name)}(?![\\w:-])`, 'i').test(task);
+  return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:-])${regexEscape(name)}(?![\\p{L}\\p{M}\\p{N}_:-])`, 'iu').test(task);
 }
 
 /** Every delete target of a memory_edit call; undefined when any is missing or not a non-empty string. */
@@ -669,11 +690,10 @@ function memoryDeleteTargets(args: Record<string, unknown>): string[] | undefine
 export function memoryEditPermitted(args: Record<string, unknown>, task: string): boolean {
   if (args.action !== undefined && typeof args.action !== 'string') return false;
   if (!isMemoryDelete(args.action)) return true;
-  const spoken = spokenText(task);
-  if (!DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken)) return false;
+  if (!requestsMemoryDelete(task)) return false;
   const targets = memoryDeleteTargets(args);
-  const named = straightQuotes(task).replace(/[“”]/g, '"');
-  return targets !== undefined && [...new Set(targets.map((target) => target.trim()))].every((target) => namesEntity(named, target));
+  const named = plainQuotes(task);
+  return targets !== undefined && [...new Set(targets.map((target) => plainQuotes(target.trim())))].every((target) => namesEntity(named, target));
 }
 
 const MAX_TRANSIENT_RETRIES = 1;
@@ -1262,7 +1282,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     const key = typeof args.key === 'string' && ['Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(args.key) ? args.key : 'Enter';
     set('key', key, 'search submission key');
   } else if (byName === 'browser_screenshot') {
-    if (typeof args.mark_elements !== 'boolean') args.mark_elements = false;
+    if (typeof args.mark_elements !== 'boolean') set('mark_elements', false, 'default: no element markers');
   } else if (byName === 'browser_assert') {
     if (expected) {
       set('type', 'text', 'assert expected text');
@@ -1297,9 +1317,13 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
   } else if (byName === 'memory_edit') {
     const actions = ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'];
     // A deletion the task never asked for becomes the note it did ask for ("Remember that …"); the gate refuses the rest.
-    const spoken = spokenText(task);
-    const unaskedDelete = isMemoryDelete(args.action) && !DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken);
-    if (unaskedDelete && MEMORY_STORE.test(spoken)) {
+    // An action the model sent as a non-string is restored after type coercion, so the gate refuses it.
+    if (generated?.action !== undefined && typeof generated.action !== 'string') {
+      args.action = generated.action;
+      return { args, repairs };
+    }
+    const unaskedDelete = isMemoryDelete(args.action) && !requestsMemoryDelete(task);
+    if (unaskedDelete && requestsMemoryStore(task)) {
       for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
       set('action', 'add_observations', 'memory deletion not requested; stored as a note');
     }
@@ -1693,7 +1717,7 @@ export class NativeNeedleAgent {
       const protectedInput = valid.ok ? overwritesProtectedInput(chosen, repaired.args, task) : undefined;
       const validation = protectedInput ? { ok: false as const, error: protectedInput } : valid;
       if (!validation.ok) {
-        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
+        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}), ms: 0 });
         continue;
       }
 

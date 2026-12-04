@@ -2,13 +2,13 @@
 
 ### Security
 - `memory_edit` deletes only what the task asks to delete (RT-19). Before this, any task that allowed a write also allowed the model to pick `delete_entities`, `delete_observations` or `delete_relations` on any entity, so "Remember that /tmp/src.md is canonical" could delete an unrelated entity. Now:
-  - A deletion needs a delete request (`delete`, `remove`, `forget` and the other file-delete words) outside bans and quoted text. "Remember that we never delete project:foo" does not count.
-  - Every entity the deletion touches must be named whole in the task: each `entityNames` entry, each `deletions[].entityName`, and both ends of each relation. A quoted multi-word name counts. A prefix does not: `project:hela` does not match `project:hela-dev`. A missing, empty or malformed target list is refused.
+  - A deletion needs an order to delete: a clause that opens with `delete`, `remove`, `forget` or another file-delete word, after fillers such as "please", outside bans and quoted text. A deletion word in a description does not count: "Remember that operators sometimes delete project:foo", "Remember that we never delete project:foo".
+  - Every entity the deletion touches must be named whole in the task: each `entityNames` entry, each `deletions[].entityName`, and both ends of each relation. A quoted multi-word name counts, and curly quotes match straight ones. A prefix does not: `project:hela` does not match `project:hela-dev`, and `projekt:m` does not match `projekt:müller` (letters, marks and digits in any script, `_`, `:` and `-` continue a name). A missing, empty or malformed target list is refused.
   - Only entity names are bound. Which observation text is removed, and which relation type between two named entities, are not checked against the task.
   - The check runs at dispatch on the live arguments.
-- When a task asks the memory to keep something ("remember", "memorize", "in memory") and gets a deletion it did not ask for, the call is repaired into the note the task asked for (`add_observations`). Any other unrequested deletion is refused, so a file-only task never gains a memory write.
-- Agent history entries carry the runtime's argument repairs (`repairs`) for dispatched calls as well as failed validations, so a rewritten call is visible in the result.
-- A `memory_edit` call whose `action` is not a string is refused.
+- When a task tells the memory to keep something (a clause opening with "Remember", "Memorize", or "Store/Save/Note … in memory") and gets a deletion it did not ask for, the call is repaired into the note the task asked for (`add_observations`). Any other unrequested deletion is refused, so a file-only task never gains a memory write.
+- Agent history entries carry the runtime's argument repairs as `repairs` for every call the runtime repaired: dispatched, failed in the cell, or rejected by validation. A rewritten call is visible in the result. The screenshot `mark_elements` default is recorded as a repair too.
+- A `memory_edit` call whose `action` is not a string is refused. It is never coerced or rewritten into a note.
 
 ### Known limits
 - Delete requests are read in English only, as with RT-12. "Hapus entity X" is refused, which fails closed.

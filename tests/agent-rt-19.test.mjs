@@ -31,13 +31,14 @@ const catalogFor = (flavour) => [{
   inputSchema: { type: 'object', properties: MEMORY_SCHEMA, required: ['action'] },
 }];
 
-async function run(tools, task, args) {
+async function run(tools, task, args, { fail = false } = {}) {
   const calls = [];
   const agent = new NativeNeedleAgent({
     agentCatalog: () => tools, agentContext: () => context,
     executeAgentTool: async (tool, repaired, permits) => {
       if (!permits(tool, repaired)) throw new Error('vetoed at dispatch');
       calls.push({ tool: tool.realName, args: structuredClone(repaired) });
+      if (fail) throw new Error('cell crashed');
       return { content: [{ type: 'text', text: 'done' }] };
     },
   }, { root: assetRoot, profile: null });
@@ -52,7 +53,9 @@ for (const flavour of ['bare', 'namespaced']) {
     const { result, calls } = await run(catalogFor(flavour), 'Remember that /tmp/src.md is the canonical source',
       { action: 'delete_entities', entityNames: ['project:x'] });
     assert.ok(calls.length >= 1, 'the note is stored');
-    assert.ok(result.history.some((step) => step.repairs?.some((note) => /memory deletion not requested/.test(note))), 'the rewrite is in the history');
+    const step = result.history.find((entry) => entry.ok);
+    assert.ok(step.repairs.some((note) => /memory deletion not requested/.test(note)), 'the rewrite is in the history');
+    assert.ok(step.repairs.some((note) => /synthesized memory observation/.test(note)), 'so is the synthesized note');
     for (const call of calls) {
       assert.equal(call.args.action, 'add_observations');
       assert.equal(call.args.entityNames, undefined);
@@ -60,8 +63,23 @@ for (const flavour of ['bare', 'namespaced']) {
     }
   });
 
+  test(`RT-19 (${flavour}): a failed dispatch keeps its repairs in the history`, async () => {
+    const { result } = await run(catalogFor(flavour), 'Remember that the build is green', { action: 'delete_entities', entityNames: ['project:x'] }, { fail: true });
+    const step = result.history.find((entry) => entry.error === 'cell crashed');
+    assert.ok(step.repairs.some((note) => /memory deletion not requested/.test(note)));
+    assert.ok(step.repairs.some((note) => /synthesized memory observation/.test(note)));
+  });
+
   test(`RT-19 (${flavour}): a file task never turns a stray deletion into a memory note`, async () => {
-    const { calls } = await run(catalogFor(flavour), 'Create the file /tmp/out.md with a summary', { action: 'delete_entities', entityNames: ['project:x'] });
+    for (const task of ['Create the file /tmp/out.md with a summary', 'Create /tmp/notes.md describing what we keep in memory',
+      'Write a guide to storing notes in memory to /tmp/guide.md']) {
+      const { calls } = await run(catalogFor(flavour), task, { action: 'delete_entities', entityNames: ['project:x'] });
+      assert.deepEqual(calls, [], task);
+    }
+  });
+
+  test(`RT-19 (${flavour}): a non-string action is refused, never rewritten`, async () => {
+    const { calls } = await run(catalogFor(flavour), 'Remember that project:x is archived', { action: ['delete_entities'], entityNames: ['project:x'] });
     assert.deepEqual(calls, []);
   });
 
@@ -82,6 +100,10 @@ test('RT-19: deletions need a delete request outside bans and quotes', () => {
   assert.equal(memoryEditPermitted(del(['project:foo']), 'Note: "delete project:foo" is a bad idea'), false);
   assert.equal(memoryEditPermitted(del(['project:foo']), 'Forget project:foo'), true);
   assert.equal(memoryEditPermitted(del(['project:foo']), 'Remove project:foo.'), true);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Please delete project:foo'), true);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Store the note in memory, then delete project:foo'), true);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Remember that operators sometimes delete project:foo'), false, 'a description is not an order');
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Save a note in memory: we delete project:foo weekly'), false);
   assert.equal(memoryEditPermitted({ action: 'add_observations', observations: [] }, 'Remember this'), true, 'writes are not RT-19 scope');
 });
 
@@ -101,5 +123,9 @@ test('RT-19: every target is named, whole, and present', () => {
   assert.equal(memoryEditPermitted({ action: 'delete_relations', relations: [{ from: 'project:hela', to: 'project:other', relationType: 'owns' }] }, task), false);
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['a.b'] }, 'Delete axb'), false, 'regex characters are literal');
   assert.equal(memoryEditPermitted({ action: { toString: 'x' }, entityNames: ['project:hela'] }, task), false, 'a non-string action is refused, not thrown');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['projekt:m'] }, 'Delete projekt:müller'), false, 'a non-ASCII letter continues the name');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['caf'] }, 'Delete café'), false);
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['projekt:müller'] }, 'Delete projekt:müller'), true);
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['it’s done'] }, 'Delete the entity “it’s done”'), true, 'curly quotes match on both sides');
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: Array(500).fill('project:hela') }, task), true, 'duplicates are checked once');
 });
