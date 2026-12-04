@@ -646,11 +646,11 @@ function requestsMemoryDelete(task: string): boolean {
 }
 
 /**
- * A clause tells the memory to keep something: "Remember …", "Memorize …", "Keep in mind …". "Write … in memory"
- * is not enough, since memory may be only the subject of a file.
+ * A sentence tells the memory to keep something: "Remember …", "Memorize …", "Keep in mind …". "Write … in memory"
+ * or "… and remember the last result" inside a sentence is not enough: memory may be only what a file is about.
  */
 function requestsMemoryStore(task: string): boolean {
-  return openingClauses(task).some((clause) => MEMORY_RECALL.test(clause));
+  return spokenText(task).split(/[.!?;\n]/).some((sentence) => MEMORY_RECALL.test(sentence.replace(LEAD_FILLER, '').trim()));
 }
 
 /** Curly quotes and case aside, so a name copied from the task still matches it. */
@@ -1325,7 +1325,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     const unaskedDelete = isMemoryDelete(args.action) && !requestsMemoryDelete(task);
     if (unaskedDelete && requestsMemoryStore(task)) {
       for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
-      set('action', 'add_observations', 'memory deletion not requested; stored as a note');
+      set('action', 'add_observations', 'memory deletion not requested; rewritten as a note');
     }
     const action = typeof args.action === 'string' && actions.includes(args.action) ? args.action : 'add_observations';
     const entityName = typeof args.entityName === 'string' && args.entityName.trim()
@@ -1727,6 +1727,10 @@ export class NativeNeedleAgent {
       const previousFailure = failedCalls.get(callKey);
       if (previousFailure) {
         if (!previousFailure.transient || previousFailure.retries >= MAX_TRANSIENT_RETRIES) {
+          // A skipped attempt still shows what the runtime made of the model's arguments.
+          if (repaired.repairs.length) {
+            history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'repeated failing call skipped', repairs: repaired.repairs, ms: 0 });
+          }
           decision = `repeated failing call skipped (${chosen.name}): ${previousFailure.error}`;
           break;
         }

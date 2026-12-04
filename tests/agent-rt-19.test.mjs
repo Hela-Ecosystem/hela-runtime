@@ -25,10 +25,10 @@ const MEMORY_SCHEMA = {
   action: { type: 'string', enum: ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'] },
   entities: array, relations: array, observations: array, entityNames: array, deletions: array,
 };
-const catalogFor = (flavour, required = ['action']) => [{
+const catalogFor = (flavour, required = ['action'], extra = {}) => [{
   name: flavour === 'bare' ? 'memory_edit' : 'hela_genome_memory_edit', cell: 'hela-genome', realName: 'memory_edit',
   description: 'Store or delete knowledge-graph entities, relations and observations.',
-  inputSchema: { type: 'object', properties: MEMORY_SCHEMA, required },
+  inputSchema: { type: 'object', properties: { ...MEMORY_SCHEMA, ...extra }, required },
 }];
 
 async function run(tools, task, args, { fail = false } = {}) {
@@ -54,7 +54,7 @@ for (const flavour of ['bare', 'namespaced']) {
       { action: 'delete_entities', entityNames: ['project:x'] });
     assert.ok(calls.length >= 1, 'the note is stored');
     const step = result.history.find((entry) => entry.ok);
-    assert.ok(step.repairs.some((note) => /memory deletion not requested/.test(note)), 'the rewrite is in the history');
+    assert.ok(step.repairs.some((note) => /memory deletion not requested; rewritten as a note/.test(note)), 'the rewrite is in the history');
     assert.ok(step.repairs.some((note) => /synthesized memory observation/.test(note)), 'so is the synthesized note');
     for (const call of calls) {
       assert.equal(call.args.action, 'add_observations');
@@ -76,15 +76,18 @@ for (const flavour of ['bare', 'namespaced']) {
     const invalid = rejected.result.history.find((entry) => !entry.ok);
     assert.match(invalid.error, /entities/);
     assert.ok(invalid.repairs.some((note) => /memory deletion not requested/.test(note)), 'validation failure');
-    const refused = await run(catalogFor(flavour), 'Delete the entity project:old-notes', { action: 'delete_entities', entityNames: ['project:other'] });
+    // weight arrives as a string and is coerced, so the refused call carries a repair.
+    const refused = await run(catalogFor(flavour, ['action'], { weight: { type: 'number' } }), 'Delete the entity project:old-notes',
+      { action: 'delete_entities', entityNames: ['project:other'], weight: '5' });
     assert.deepEqual(refused.calls, []);
-    assert.ok(refused.result.history.some((entry) => entry.error === 'not permitted for this task'));
+    const denial = refused.result.history.find((entry) => entry.error === 'not permitted for this task');
+    assert.ok(denial.repairs.some((note) => /^weight: coerced/.test(note)), 'permission refusal');
   });
 
   test(`RT-19 (${flavour}): a file task never turns a stray deletion into a memory note`, async () => {
     for (const task of ['Create the file /tmp/out.md with a summary', 'Create /tmp/notes.md describing what we keep in memory',
       'Write a guide to storing notes in memory to /tmp/guide.md', 'Write a guide to storing notes in memory',
-      'Save the summary in memory and in a file']) {
+      'Save the summary in memory and in a file', 'Write a file explaining how operators archive logs and remember the last result']) {
       const { calls } = await run(catalogFor(flavour), task, { action: 'delete_entities', entityNames: ['project:x'] });
       assert.deepEqual(calls, [], task);
     }
@@ -139,6 +142,7 @@ test('RT-19: every target is named, whole, and present', () => {
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['projekt:m'] }, 'Delete projekt:müller'), false, 'a non-ASCII letter continues the name');
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['caf'] }, 'Delete café'), false);
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['projekt:müller'] }, 'Delete projekt:müller'), true);
-  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['it’s done'] }, 'Delete the entity “it’s done”'), true, 'curly quotes match on both sides');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ["it's done"] }, 'Delete the entity “it’s done”'), true, 'a straight name matches a curly task');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['it’s done'] }, "Delete the entity it's done"), true, 'and the other way round');
   assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: Array(500).fill('project:hela') }, task), true, 'duplicates are checked once');
 });
