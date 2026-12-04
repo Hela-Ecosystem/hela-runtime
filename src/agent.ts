@@ -64,6 +64,8 @@ export interface HistoryStep {
   ok: boolean;
   result?: string;
   error?: string;
+  /** What the runtime changed in the model's arguments before dispatch, so a rewritten call is visible. */
+  repairs?: string[];
   ms: number;
 }
 
@@ -631,6 +633,12 @@ type TaskGate = ReturnType<typeof taskGate>;
 const MEMORY_DELETES = new Set(['delete_entities', 'delete_observations', 'delete_relations']);
 /** "Forget X" asks the memory graph for a deletion; it stays out of DELETE_ACTION, which also governs file tools. */
 const MEMORY_FORGET = /\bforget\b/i;
+/** Only a task that asks the memory itself to keep something may have a stray deletion turned into a note. */
+const MEMORY_STORE = /\b(?:remember|memori[sz]e|keep in mind)\b|\b(?:in|to|into)\s+(?:the\s+|project\s+)?(?:memory|knowledge\s+graph)\b/i;
+
+function isMemoryDelete(action: unknown): boolean {
+  return typeof action === 'string' && MEMORY_DELETES.has(action);
+}
 
 function regexEscape(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -659,12 +667,13 @@ function memoryDeleteTargets(args: Record<string, unknown>): string[] | undefine
  * and every entity it touches must be named in the task. "Remember that …" never deletes.
  */
 export function memoryEditPermitted(args: Record<string, unknown>, task: string): boolean {
-  if (!MEMORY_DELETES.has(String(args.action))) return true;
+  if (args.action !== undefined && typeof args.action !== 'string') return false;
+  if (!isMemoryDelete(args.action)) return true;
   const spoken = spokenText(task);
   if (!DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken)) return false;
   const targets = memoryDeleteTargets(args);
   const named = straightQuotes(task).replace(/[“”]/g, '"');
-  return targets !== undefined && targets.every((target) => namesEntity(named, target.trim()));
+  return targets !== undefined && [...new Set(targets.map((target) => target.trim()))].every((target) => namesEntity(named, target));
 }
 
 const MAX_TRANSIENT_RETRIES = 1;
@@ -1289,12 +1298,12 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     const actions = ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'];
     // A deletion the task never asked for becomes the note it did ask for ("Remember that …"); the gate refuses the rest.
     const spoken = spokenText(task);
-    const unaskedDelete = MEMORY_DELETES.has(String(args.action)) && !DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken);
-    if (unaskedDelete && asksFor(task, [WRITE_ACTION])) {
+    const unaskedDelete = isMemoryDelete(args.action) && !DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken);
+    if (unaskedDelete && MEMORY_STORE.test(spoken)) {
       for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
       set('action', 'add_observations', 'memory deletion not requested; stored as a note');
     }
-    const action = actions.includes(String(args.action)) ? String(args.action) : 'add_observations';
+    const action = typeof args.action === 'string' && actions.includes(args.action) ? args.action : 'add_observations';
     const entityName = typeof args.entityName === 'string' && args.entityName.trim()
       ? args.entityName.trim()
       : process.env.HELA_MEMORY_ENTITY || 'project:hela-dev-workspace-runtime';
@@ -1729,6 +1738,7 @@ export class NativeNeedleAgent {
           args: repaired.args,
           ok: outcome.ok,
           ...(outcome.ok ? {} : { error: outcome.error }),
+          ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}),
           result: asText(result),
           ms,
         });
@@ -1767,6 +1777,7 @@ export class NativeNeedleAgent {
           args: repaired.args,
           ok: false,
           error: message,
+          ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}),
           ms: Date.now() - callStarted,
         });
         lastCallOk = false;
