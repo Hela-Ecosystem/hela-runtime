@@ -1,0 +1,97 @@
+// RT-19: memory_edit deletes only what the task asks to delete. "Remember that …" never deletes, and every entity a
+// deletion touches must be named in the task. Run-loop cases use a bare and a namespaced catalog.
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { NativeNeedleAgent, memoryEditPermitted } from '../dist/agent.js';
+
+const scratch = mkdtempSync(path.join(os.tmpdir(), 'hela-agent-rt19-'));
+const assetRoot = path.join(scratch, 'install');
+try {
+  mkdirSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle'), { recursive: true });
+  for (const name of ['needle3', 'needle3.cact']) writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', name), '');
+  writeFileSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle', 'hela-system.txt'), 'HeLa cells.\n');
+} catch (error) {
+  rmSync(scratch, { recursive: true, force: true });
+  throw error;
+}
+test.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+const context = { workspaceRoot: path.join(scratch, 'ws'), cwd: path.join(scratch, 'cwd') };
+const array = { type: 'array' };
+const MEMORY_SCHEMA = {
+  action: { type: 'string', enum: ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'] },
+  entities: array, relations: array, observations: array, entityNames: array, deletions: array,
+};
+const catalogFor = (flavour) => [{
+  name: flavour === 'bare' ? 'memory_edit' : 'hela_genome_memory_edit', cell: 'hela-genome', realName: 'memory_edit',
+  description: 'Store or delete knowledge-graph entities, relations and observations.',
+  inputSchema: { type: 'object', properties: MEMORY_SCHEMA, required: ['action'] },
+}];
+
+async function run(tools, task, args) {
+  const calls = [];
+  const agent = new NativeNeedleAgent({
+    agentCatalog: () => tools, agentContext: () => context,
+    executeAgentTool: async (tool, repaired, permits) => {
+      if (!permits(tool, repaired)) throw new Error('vetoed at dispatch');
+      calls.push({ tool: tool.realName, args: structuredClone(repaired) });
+      return { content: [{ type: 'text', text: 'done' }] };
+    },
+  }, { root: assetRoot, profile: null });
+  agent.choose = async () => tools[0].name;
+  agent.arguments = async () => ({ args: structuredClone(args) });
+  const result = await agent.run({ task, maxIterations: 3, maxToolCalls: 3 });
+  return { result, calls };
+}
+
+for (const flavour of ['bare', 'namespaced']) {
+  test(`RT-19 (${flavour}): "Remember that …" stores a note and never deletes`, async () => {
+    const { calls } = await run(catalogFor(flavour), 'Remember that /tmp/src.md is the canonical source',
+      { action: 'delete_entities', entityNames: ['project:x'] });
+    assert.ok(calls.length >= 1, 'the note is stored');
+    for (const call of calls) {
+      assert.equal(call.args.action, 'add_observations');
+      assert.equal(call.args.entityNames, undefined);
+      assert.match(JSON.stringify(call.args.observations), /canonical source/);
+    }
+  });
+
+  test(`RT-19 (${flavour}): a named deletion runs; an unnamed target never does`, async () => {
+    const named = await run(catalogFor(flavour), 'Delete the entity project:old-notes from memory',
+      { action: 'delete_entities', entityNames: ['project:old-notes'] });
+    assert.deepEqual(named.calls.map((call) => call.args.entityNames), [['project:old-notes']]);
+    for (const entityNames of [['project:other'], ['project:old-notes', 'project:other']]) {
+      const { calls } = await run(catalogFor(flavour), 'Delete the entity project:old-notes from memory', { action: 'delete_entities', entityNames });
+      assert.deepEqual(calls, [], JSON.stringify(entityNames));
+    }
+  });
+}
+
+test('RT-19: deletions need a delete request outside bans and quotes', () => {
+  const del = (names) => ({ action: 'delete_entities', entityNames: names });
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Remember that we never delete project:foo'), false);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Note: "delete project:foo" is a bad idea'), false);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Forget project:foo'), true);
+  assert.equal(memoryEditPermitted(del(['project:foo']), 'Remove project:foo.'), true);
+  assert.equal(memoryEditPermitted({ action: 'add_observations', observations: [] }, 'Remember this'), true, 'writes are not RT-19 scope');
+});
+
+test('RT-19: every target is named, whole, and present', () => {
+  const task = 'Delete the entity "project:old notes" and its relation from project:hela';
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['project:old notes'] }, task), true, 'a quoted name is still named');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['project:hela-dev'] }, task), false);
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['project:hel'] }, task), false, 'a prefix is not the name');
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['project:hela'] }, 'Delete project:hela-dev'), false);
+  for (const entityNames of [undefined, [], [''], [42], 'project:hela']) {
+    assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames }, task), false, JSON.stringify(entityNames));
+  }
+  assert.equal(memoryEditPermitted({ action: 'delete_observations', deletions: [{ entityName: 'project:hela', observations: ['x'] }] }, task), true);
+  assert.equal(memoryEditPermitted({ action: 'delete_observations', deletions: [{ entityName: 'project:other', observations: ['x'] }] }, task), false);
+  assert.equal(memoryEditPermitted({ action: 'delete_observations', deletions: [null] }, task), false);
+  assert.equal(memoryEditPermitted({ action: 'delete_relations', relations: [{ from: 'project:hela', to: 'project:old notes', relationType: 'owns' }] }, task), true);
+  assert.equal(memoryEditPermitted({ action: 'delete_relations', relations: [{ from: 'project:hela', to: 'project:other', relationType: 'owns' }] }, task), false);
+  assert.equal(memoryEditPermitted({ action: 'delete_entities', entityNames: ['a.b'] }, 'Delete axb'), false, 'regex characters are literal');
+});

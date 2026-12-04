@@ -614,6 +614,7 @@ function taskGate(task: string) {
     /** Without args: may the tool be planned or offered. With args: may this call be dispatched. */
     permits(tool: GatedTool, args?: Record<string, unknown>): boolean {
       if (isBanned(tool.realName)) return false;
+      if (args && tool.realName === 'memory_edit' && !memoryEditPermitted(args, task)) return false;
       if (!restricted) return true;
       if (!validAnnotations(tool.annotations)) return false;
       if (tool.realName === 'execute_command') {
@@ -626,6 +627,45 @@ function taskGate(task: string) {
 }
 
 type TaskGate = ReturnType<typeof taskGate>;
+
+const MEMORY_DELETES = new Set(['delete_entities', 'delete_observations', 'delete_relations']);
+/** "Forget X" asks the memory graph for a deletion; it stays out of DELETE_ACTION, which also governs file tools. */
+const MEMORY_FORGET = /\bforget\b/i;
+
+function regexEscape(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** True when the task names this entity: the whole name, not a prefix of a longer one (`project:hela` vs `project:hela-dev`). */
+function namesEntity(task: string, name: string): boolean {
+  return new RegExp(`(?<![\\w:-])${regexEscape(name)}(?![\\w:-])`, 'i').test(task);
+}
+
+/** Every delete target of a memory_edit call; undefined when any is missing or not a non-empty string. */
+function memoryDeleteTargets(args: Record<string, unknown>): string[] | undefined {
+  const strings = (values: unknown[]) => (values.every((value) => typeof value === 'string' && value.trim() !== '') ? values as string[] : undefined);
+  const list = (value: unknown) => (Array.isArray(value) && value.length ? value : undefined);
+  const records = (value: unknown) => list(value)?.every((item) => item !== null && typeof item === 'object') ? list(value) as Record<string, unknown>[] : undefined;
+  switch (args.action) {
+    case 'delete_entities': { const names = list(args.entityNames); return names && strings(names); }
+    case 'delete_observations': { const items = records(args.deletions); return items && strings(items.map((item) => item.entityName)); }
+    case 'delete_relations': { const items = records(args.relations); return items && strings(items.flatMap((item) => [item.from, item.to])); }
+    default: return undefined;
+  }
+}
+
+/**
+ * RT-19: a memory deletion needs a task that asks for one ("delete", "remove", "forget", outside bans and quotes),
+ * and every entity it touches must be named in the task. "Remember that …" never deletes.
+ */
+export function memoryEditPermitted(args: Record<string, unknown>, task: string): boolean {
+  if (!MEMORY_DELETES.has(String(args.action))) return true;
+  const spoken = spokenText(task);
+  if (!DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken)) return false;
+  const targets = memoryDeleteTargets(args);
+  const named = straightQuotes(task).replace(/[“”]/g, '"');
+  return targets !== undefined && targets.every((target) => namesEntity(named, target.trim()));
+}
 
 const MAX_TRANSIENT_RETRIES = 1;
 const TRANSIENT_ERROR = /time[sd]?[\s-]?out|etimedout|econnreset|econnrefused|epipe|eagain|temporar|unavailable|restart|not ready/i;
@@ -1247,6 +1287,13 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     set('pattern', file ? `*${path.extname(file)}` : '*', 'file pattern');
   } else if (byName === 'memory_edit') {
     const actions = ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'];
+    // A deletion the task never asked for becomes the note it did ask for ("Remember that …"); the gate refuses the rest.
+    const spoken = spokenText(task);
+    const unaskedDelete = MEMORY_DELETES.has(String(args.action)) && !DELETE_ACTION.request.test(spoken) && !MEMORY_FORGET.test(spoken);
+    if (unaskedDelete && asksFor(task, [WRITE_ACTION])) {
+      for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
+      set('action', 'add_observations', 'memory deletion not requested; stored as a note');
+    }
     const action = actions.includes(String(args.action)) ? String(args.action) : 'add_observations';
     const entityName = typeof args.entityName === 'string' && args.entityName.trim()
       ? args.entityName.trim()

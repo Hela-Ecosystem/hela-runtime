@@ -1,3 +1,16 @@
+## [1.5.3] - 2026-12-04
+
+### Security
+- `memory_edit` deletes only what the task asks to delete (RT-19). Before this, any task that allowed a write also allowed the model to pick `delete_entities`, `delete_observations` or `delete_relations` on any entity, so "Remember that /tmp/src.md is canonical" could delete an unrelated entity. Now:
+  - A deletion needs a delete request (`delete`, `remove`, `forget` and the other file-delete words) outside bans and quoted text. "Remember that we never delete project:foo" does not count.
+  - Every entity the deletion touches must be named whole in the task: each `entityNames` entry, each `deletions[].entityName`, and both ends of each relation. A quoted multi-word name counts. A prefix does not: `project:hela` does not match `project:hela-dev`. A missing, empty or malformed target list is refused.
+  - The check runs at dispatch on the live arguments.
+- When a remember-style task gets a deletion it did not ask for, the call is repaired into the note the task asked for (`add_observations`), and the repair is recorded.
+
+### Known limits
+- Delete requests are read in English only, as with RT-12. "Hapus entity X" is refused, which fails closed.
+- Writes are not bound to the task's entities. Choosing among several named targets in general is RT-18.
+
 ## [1.5.2] - 2026-12-03
 
 ### Fixed
