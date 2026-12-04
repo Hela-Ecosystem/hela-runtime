@@ -64,6 +64,8 @@ export interface HistoryStep {
   ok: boolean;
   result?: string;
   error?: string;
+  /** What the runtime changed in the model's arguments before dispatch, so a rewritten call is visible. */
+  repairs?: string[];
   ms: number;
 }
 
@@ -614,6 +616,7 @@ function taskGate(task: string) {
     /** Without args: may the tool be planned or offered. With args: may this call be dispatched. */
     permits(tool: GatedTool, args?: Record<string, unknown>): boolean {
       if (isBanned(tool.realName)) return false;
+      if (args && tool.realName === 'memory_edit' && !memoryEditPermitted(args, task)) return false;
       if (!restricted) return true;
       if (!validAnnotations(tool.annotations)) return false;
       if (tool.realName === 'execute_command') {
@@ -626,6 +629,73 @@ function taskGate(task: string) {
 }
 
 type TaskGate = ReturnType<typeof taskGate>;
+
+const MEMORY_DELETES = new Set(['delete_entities', 'delete_observations', 'delete_relations']);
+/** "Forget X" asks the memory graph for a deletion; it stays out of DELETE_ACTION, which also governs file tools. */
+const MEMORY_FORGET = /\bforget\b/i;
+const MEMORY_RECALL = /^(?:remember|memori[sz]e|keep in mind)\b/i;
+
+/** The task's clauses with bans and quotes removed and fillers ("please", "now") trimmed from each opening. */
+function openingClauses(task: string): string[] {
+  return spokenText(task).split(CLAUSE_BREAK).map((clause) => clause.replace(LEAD_FILLER, '').trim()).filter(Boolean);
+}
+
+/** A clause orders a deletion ("Delete …", "Please forget …"); a deletion word inside a description does not. */
+function requestsMemoryDelete(task: string): boolean {
+  return openingClauses(task).some((clause) => clause.match(DELETE_ACTION.request)?.index === 0 || clause.match(MEMORY_FORGET)?.index === 0);
+}
+
+/**
+ * A sentence tells the memory to keep something: "Remember …", "Memorize …", "Keep in mind …". "Write … in memory"
+ * or "… and remember the last result" inside a sentence is not enough: memory may be only what a file is about.
+ */
+function requestsMemoryStore(task: string): boolean {
+  return spokenText(task).split(/[.!?;\n]/).some((sentence) => MEMORY_RECALL.test(sentence.replace(LEAD_FILLER, '').trim()));
+}
+
+/** Curly quotes and case aside, so a name copied from the task still matches it. */
+function plainQuotes(text: string): string {
+  return straightQuotes(text).replace(/[“”]/g, '"').replace(/‘/g, "'");
+}
+
+function isMemoryDelete(action: unknown): boolean {
+  return typeof action === 'string' && MEMORY_DELETES.has(action);
+}
+
+function regexEscape(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** True when the task names this entity: the whole name, not a prefix of a longer one (`project:hela` vs `project:hela-dev`). */
+function namesEntity(task: string, name: string): boolean {
+  return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:-])${regexEscape(name)}(?![\\p{L}\\p{M}\\p{N}_:-])`, 'iu').test(task);
+}
+
+/** Every delete target of a memory_edit call; undefined when any is missing or not a non-empty string. */
+function memoryDeleteTargets(args: Record<string, unknown>): string[] | undefined {
+  const strings = (values: unknown[]) => (values.every((value) => typeof value === 'string' && value.trim() !== '') ? values as string[] : undefined);
+  const list = (value: unknown) => (Array.isArray(value) && value.length ? value : undefined);
+  const records = (value: unknown) => list(value)?.every((item) => item !== null && typeof item === 'object') ? list(value) as Record<string, unknown>[] : undefined;
+  switch (args.action) {
+    case 'delete_entities': { const names = list(args.entityNames); return names && strings(names); }
+    case 'delete_observations': { const items = records(args.deletions); return items && strings(items.map((item) => item.entityName)); }
+    case 'delete_relations': { const items = records(args.relations); return items && strings(items.flatMap((item) => [item.from, item.to])); }
+    default: return undefined;
+  }
+}
+
+/**
+ * RT-19: a memory deletion needs a task that asks for one ("delete", "remove", "forget", outside bans and quotes),
+ * and every entity it touches must be named in the task. "Remember that …" never deletes.
+ */
+export function memoryEditPermitted(args: Record<string, unknown>, task: string): boolean {
+  if (args.action !== undefined && typeof args.action !== 'string') return false;
+  if (!isMemoryDelete(args.action)) return true;
+  if (!requestsMemoryDelete(task)) return false;
+  const targets = memoryDeleteTargets(args);
+  const named = plainQuotes(task);
+  return targets !== undefined && [...new Set(targets.map((target) => plainQuotes(target.trim())))].every((target) => namesEntity(named, target));
+}
 
 const MAX_TRANSIENT_RETRIES = 1;
 const TRANSIENT_ERROR = /time[sd]?[\s-]?out|etimedout|econnreset|econnrefused|epipe|eagain|temporar|unavailable|restart|not ready/i;
@@ -1099,6 +1169,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
   const properties = schemaProperties(tool);
   for (const [key, value] of Object.entries(args)) {
+    // A memory action must arrive as a string: coercing it could turn ['delete_entities'] into a deletion (RT-19).
+    if (tool.realName === 'memory_edit' && key === 'action') continue;
     const coerced = coerceType(value, properties[key]?.type);
     if (coerced !== value) {
       args[key] = coerced;
@@ -1213,7 +1285,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     const key = typeof args.key === 'string' && ['Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(args.key) ? args.key : 'Enter';
     set('key', key, 'search submission key');
   } else if (byName === 'browser_screenshot') {
-    if (typeof args.mark_elements !== 'boolean') args.mark_elements = false;
+    if (typeof args.mark_elements !== 'boolean') set('mark_elements', false, 'default: no element markers');
   } else if (byName === 'browser_assert') {
     if (expected) {
       set('type', 'text', 'assert expected text');
@@ -1247,7 +1319,15 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     set('pattern', file ? `*${path.extname(file)}` : '*', 'file pattern');
   } else if (byName === 'memory_edit') {
     const actions = ['create_entities', 'create_relations', 'add_observations', 'delete_entities', 'delete_observations', 'delete_relations'];
-    const action = actions.includes(String(args.action)) ? String(args.action) : 'add_observations';
+    // A deletion the task never asked for becomes the note it did ask for ("Remember that …"); the gate refuses the rest.
+    // An action the model sent as a non-string is left as it is (it was not coerced), so the gate refuses it.
+    if (args.action !== undefined && typeof args.action !== 'string') return { args, repairs };
+    const unaskedDelete = isMemoryDelete(args.action) && !requestsMemoryDelete(task);
+    if (unaskedDelete && requestsMemoryStore(task)) {
+      for (const key of ['entityNames', 'deletions', 'relations', 'observations']) delete args[key];
+      set('action', 'add_observations', 'memory deletion not requested; rewritten as a note');
+    }
+    const action = typeof args.action === 'string' && actions.includes(args.action) ? args.action : 'add_observations';
     const entityName = typeof args.entityName === 'string' && args.entityName.trim()
       ? args.entityName.trim()
       : process.env.HELA_MEMORY_ENTITY || 'project:hela-dev-workspace-runtime';
@@ -1637,7 +1717,7 @@ export class NativeNeedleAgent {
       const protectedInput = valid.ok ? overwritesProtectedInput(chosen, repaired.args, task) : undefined;
       const validation = protectedInput ? { ok: false as const, error: protectedInput } : valid;
       if (!validation.ok) {
-        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ms: 0 });
+        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: `${validation.error}; repairs=${repaired.repairs.join(', ')}`, ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}), ms: 0 });
         continue;
       }
 
@@ -1647,6 +1727,10 @@ export class NativeNeedleAgent {
       const previousFailure = failedCalls.get(callKey);
       if (previousFailure) {
         if (!previousFailure.transient || previousFailure.retries >= MAX_TRANSIENT_RETRIES) {
+          // A skipped attempt still shows what the runtime made of the model's arguments.
+          if (repaired.repairs.length) {
+            history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'repeated failing call skipped', repairs: repaired.repairs, ms: 0 });
+          }
           decision = `repeated failing call skipped (${chosen.name}): ${previousFailure.error}`;
           break;
         }
@@ -1656,7 +1740,7 @@ export class NativeNeedleAgent {
       // The only way to a cell: whatever planning or the model chose, the gate sees the final arguments. The host
       // asks it again about the live descriptor, which can differ from the cached one the catalog was built from.
       const block = (): void => {
-        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'not permitted for this task', ms: 0 });
+        history.push({ iteration: iterations, intent: intentForTool(chosen.realName), tool: chosen.name, args: repaired.args, ok: false, error: 'not permitted for this task', ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}), ms: 0 });
         lastCallOk = false;
         decision = `blocked by the permission gate (${chosen.name})`;
       };
@@ -1682,6 +1766,7 @@ export class NativeNeedleAgent {
           args: repaired.args,
           ok: outcome.ok,
           ...(outcome.ok ? {} : { error: outcome.error }),
+          ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}),
           result: asText(result),
           ms,
         });
@@ -1720,6 +1805,7 @@ export class NativeNeedleAgent {
           args: repaired.args,
           ok: false,
           error: message,
+          ...(repaired.repairs.length ? { repairs: repaired.repairs } : {}),
           ms: Date.now() - callStarted,
         });
         lastCallOk = false;
