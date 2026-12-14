@@ -21,14 +21,25 @@ function parseArgs(args: string[]) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const rt = new HelaRuntime();
+  // With --transport http the adapter owns the port and serves /healthz itself;
+  // starting the daemon health server on the same HELA_HTTP_PORT made both bind
+  // the same port and left /mcp answering 404 behind the health server.
+  const rt = new HelaRuntime({ httpHealthPort: opts.transport === 'http' ? 0 : undefined });
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     console.error('[hela-runtime] shutting down...');
     await rt.shutdown();
     process.exit(0);
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  if (opts.transport !== 'http') {
+    // A stdio client that exits closes the pipe; shut down instead of idling as an orphan.
+    process.stdin.once('end', shutdown);
+    process.stdin.once('close', shutdown);
+  }
 
   try {
     await rt.boot();

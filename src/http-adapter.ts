@@ -52,11 +52,15 @@ export class HttpAdapter {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not Found');
     });
-    this.httpServer.on('error', (err) => {
-      console.error(`[hela-runtime] http server error: ${err.message}`);
-    });
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
+      const onStartError = (err: Error) => {
+        console.error(`[hela-runtime] http server error: ${err.message}`);
+        reject(err);
+      };
+      this.httpServer!.once('error', onStartError);
       this.httpServer!.listen(this.options.port, this.options.host, () => {
+        this.httpServer!.removeListener('error', onStartError);
+        this.httpServer!.on('error', (err) => console.error(`[hela-runtime] http server error: ${err.message}`));
         console.error(`[hela-runtime] http on ${this.options.host}:${this.options.port}`);
         resolve();
       });

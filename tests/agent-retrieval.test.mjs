@@ -120,16 +120,23 @@ test('argument repair fills schema-valid values', () => {
   assert.match(asserted.args.target, /querySelector\("h1"\)/);
 });
 
-test('relative source paths resolve against the installation root', () => {
+test('explicit relative paths use cwd; only bare cell/src paths resolve against the installation root', () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'hela-agent-paths-'));
   const workspace = path.join(root, 'workspace');
   mkdirSync(workspace);
-  mkdirSync(path.join(root, 'hela-runtime'));
+  mkdirSync(path.join(root, 'hela-runtime', 'src'), { recursive: true });
+  mkdirSync(path.join(workspace, 'hela-runtime'), { recursive: true });
   writeFileSync(path.join(root, 'hela-runtime', 'package.json'), '{}');
+  writeFileSync(path.join(root, 'hela-runtime', 'src', 'index.ts'), 'export {};');
+  writeFileSync(path.join(workspace, 'hela-runtime', 'package.json'), '{"workspace":true}');
   const paths = { workspaceRoot: workspace, cwd: workspace };
   try {
-    const read = repairArgs(catalog.find((entry) => entry.name === 'read_file'), {}, 'Read hela-runtime/package.json and tell me the version', [], paths);
-    assert.equal(read.args.path, path.join(root, 'hela-runtime', 'package.json'));
+    const read = repairArgs(catalog.find((entry) => entry.name === 'read_file'), {}, 'Read hela-runtime/src/index.ts and tell me what it exports', [], paths);
+    assert.equal(read.args.path, path.join(root, 'hela-runtime', 'src', 'index.ts'));
+    const explicit = repairArgs(catalog.find((entry) => entry.name === 'read_file'), {}, 'Read ./hela-runtime/package.json and tell me the version', [], paths);
+    assert.equal(explicit.args.path, path.join(workspace, 'hela-runtime', 'package.json'), 'an explicit ./ path stays in the workspace, not the installation root');
+    const bare = repairArgs(catalog.find((entry) => entry.name === 'read_file'), {}, 'Read hela-runtime/package.json and tell me the version', [], paths);
+    assert.equal(bare.args.path, path.join(workspace, 'hela-runtime', 'package.json'), 'a non-src cell path is not treated as a sibling source tree');
 
     const write = repairArgs(catalog.find((entry) => entry.name === 'write_file'), {}, 'Create notes.md with notes about the runtime', [], paths);
     assert.equal(write.args.path, path.join(workspace, 'notes.md'));

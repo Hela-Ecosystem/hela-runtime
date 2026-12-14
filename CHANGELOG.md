@@ -1,3 +1,12 @@
+## [1.5.4] - 2026-12-15
+
+### Fixed
+- `hela.catalog.search`/`list` match a full cell id as a unit and index only the distinctive cell name for keywords, so an unknown or specific cell id no longer returns unrelated tools or inflates `count` (RT-14).
+- The stdio runtime shuts down and reaps its cells when the client closes stdin, instead of staying alive as an orphan still running a cell (RT-15).
+- `extractDomain` scans each token once instead of comparing every dotted token against every TLD suffix: 10,000 and 20,000 repetitions of "Node.js." complete in about 7 ms instead of 5.7 s or more (RT-20).
+- `resolveFilePath` resolves explicit `./` and `../` paths against the task cwd and keeps the sibling-source heuristic only for bare `cell/src/...` forms; a backticked command under a non-English ban is refused even when the task also asks for an explanation (RT-21).
+- `--transport http` owns `HELA_HTTP_PORT` instead of colliding with the optional daemon health server on the same port, which left `/mcp` answering 404 while `/healthz` looked healthy; the HTTP adapter now rejects its start promise when the listener cannot bind (ISS-50).
+
 ## [1.5.3] - 2026-12-04
 
 ### Security

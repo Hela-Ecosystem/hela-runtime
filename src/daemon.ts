@@ -45,6 +45,8 @@ export interface RuntimeOptions {
   shutdownGraceMs?: number;
   restartDelayMs?: number;
   maxRestartAttempts?: number;
+  /** Port for the optional HTTP health server; 0 disables it (defaults to HELA_HTTP_PORT). */
+  httpHealthPort?: number;
 }
 
 type CellMetrics = { starts: number; restarts: number; failures: number; toolCalls: number; totalMs: number; maxMs: number };
@@ -512,7 +514,7 @@ export class HelaRuntime {
     for (const spec of recoverySpecs) await this.bootOne(spec);
 
     // optional HTTP health endpoint
-    const httpPort = parseInt(process.env.HELA_HTTP_PORT || '0', 10);
+    const httpPort = this.options.httpHealthPort ?? parseInt(process.env.HELA_HTTP_PORT || '0', 10);
     if (httpPort > 0) {
       const srv = http.createServer((req, res) => {
         if (req.url === '/livez') {

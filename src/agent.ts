@@ -296,7 +296,8 @@ interface ScoredDoc {
 
 function buildDocs(tools: AgentTool[], withCell: boolean): ScoredDoc[] {
   return tools.map((tool) => {
-    const name = `${withCell ? `${tool.cell} ` : ''}${tool.realName}`.replace(/_/g, ' ');
+    const cell = withCell ? tool.cell.replace(/^hela-/i, '') : '';
+    const name = `${cell} ${tool.realName}`.replace(/_/g, ' ');
     const text = `${name} ${name} ${tool.description ?? ''} ${JSON.stringify(tool.inputSchema?.properties ?? {})}`;
     const tf = new Map<string, number>();
     for (const token of tokenize(text)) tf.set(token, (tf.get(token) ?? 0) + 1);
@@ -345,7 +346,16 @@ function scoreDocs(docs: ScoredDoc[], words: string, phrasing?: string): Array<{
  * task, where a cell name or a path must not select tools and the intent boosts apply.
  */
 export function scoreTools(tools: AgentTool[], query: string, options: { catalog?: boolean; context?: string } = {}): Array<{ tool: AgentTool; score: number }> {
-  if (options.catalog) return scoreDocs(buildDocs(tools, true), query);
+  if (options.catalog) {
+    // A full cell ID selects a cell even when another tool mentions it in its description.
+    const cell = query.match(/(?<!\S)hela-[\w-]+(?!\S)/i)?.[0];
+    if (!cell) return scoreDocs(buildDocs(tools, true), query);
+    const id = cell.toLowerCase();
+    const matches = tools.filter((tool) => tool.cell.toLowerCase() === id);
+    const keywords = query.replace(cell, ' ');
+    if (!tokenize(keywords).length) return matches.map((tool) => ({ tool, score: 1 }));
+    return scoreDocs(buildDocs(matches, true), keywords);
+  }
   return scoreDocs(buildDocs(tools, false), withoutPaths(`${query} ${options.context ?? ''}`), maskPaths(query));
 }
 
@@ -784,8 +794,12 @@ function extractUrl(text: string): string | undefined {
 }
 
 function extractDomain(text: string): string | undefined {
-  const match = text.match(/\b((?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|ai|app|gov|edu|co|uk|de|fr|jp|cn|info|me|xyz))\b/i);
-  return match?.[1];
+  // Consume each dotted token once. Keep a trailing underscore so "example.com_x" fails the word boundary.
+  for (const [token] of text.matchAll(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)*_?/gi)) {
+    const domain = token.match(/^.+\.(?:com|org|net|io|dev|ai|app|gov|edu|co|uk|de|fr|jp|cn|info|me|xyz)\b/i);
+    if (domain) return domain[0];
+  }
+  return undefined;
 }
 
 function extractQuoted(text: string): string | undefined {
@@ -803,13 +817,20 @@ function extractFilename(text: string): string | undefined {
   return bare?.[1];
 }
 
+function isSiblingSource(value: string): boolean {
+  return /^[\w-]+\/src(?:\/|$)/.test(value) && !value.split('/').includes('..');
+}
+
 function resolveFilePath(value: string | undefined, context: AgentContext, forWrite = false): string | undefined {
   if (!value) return undefined;
   if (value.startsWith('/') || value.startsWith('~/')) return value;
-  const installationRoot = path.dirname(context.workspaceRoot);
+  if (/^\.{1,2}\//.test(value)) return path.resolve(context.cwd, value);
   const candidates = value.includes('/')
-    ? [path.join(installationRoot, value), path.join(context.cwd, value), path.join(context.workspaceRoot, value)]
+    ? [path.join(context.cwd, value), path.join(context.workspaceRoot, value)]
     : [path.join(context.workspaceRoot, value), path.join(context.cwd, value)];
+  if (isSiblingSource(value)) {
+    candidates.unshift(path.join(path.dirname(context.workspaceRoot), value));
+  }
   for (const candidate of candidates) if (fs.existsSync(candidate)) return candidate;
   // New files land next to an existing parent when the caller named a source
   // tree, otherwise in the workspace.
@@ -821,8 +842,8 @@ function resolveFilePath(value: string | undefined, context: AgentContext, forWr
 
 function extractPath(text: string): string | undefined {
   const quoted = extractQuoted(text);
-  if (quoted && (quoted.startsWith('/') || quoted.startsWith('./') || quoted.startsWith('~/'))) return quoted;
-  const match = text.match(/(?:^|\s)((?:~\/|\/|\.\/)[^\s"'<>)\]]+)/);
+  if (quoted && /^(?:~|\.{1,2})?\//.test(quoted)) return quoted;
+  const match = text.match(/(?:^|\s)((?:~|\.{1,2})?\/[^\s"'<>)\]]+)/);
   if (!match) return undefined;
   // Sentence punctuation ends the path, as in replaceIfPath: "…/NOTICE." names "…/NOTICE".
   let end = match[1].length;
@@ -939,9 +960,15 @@ function runtimeCommand(task: string): { command: string; readOnly: boolean } | 
   return RUNTIME_COMMANDS.find((entry) => entry.pattern.test(lower));
 }
 
-function shellCommandFor(task: string, modelCommand?: unknown): string | undefined {
+function shellCommandFor(task: string, gate: TaskGate, modelCommand?: unknown): string | undefined {
   const backtick = task.match(/`([^`]{2,300})`/);
-  if (backtick) return backtick[1].trim();
+  if (backtick) {
+    // A quotation can be an example to explain. Require an order, and never fall through to another command.
+    const prefix = task.slice(0, backtick.index).trim();
+    if (/\bjangan\b/i.test(task.replace(backtick[0], ' ')) || !gate.permits({ realName: 'execute_command' })) return undefined;
+    if (task.trim() === backtick[0] || mayRunModelCommand(prefix) || /^(?:tolong\s+)?jalankan\b/i.test(prefix)) return backtick[1].trim();
+    return undefined;
+  }
   const fixed = runtimeCommand(task);
   if (fixed) return fixed.command;
   if (typeof modelCommand === 'string') {
@@ -1180,8 +1207,10 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
 
   const url = extractUrl(task);
   const domain = extractDomain(task);
-  const file = extractFilename(task);
   const quotedPath = extractPath(task);
+  const filename = extractFilename(task);
+  // Keep the relative prefix when the filename matcher only found "README" or the last word in a quoted path.
+  const file = filename && quotedPath?.endsWith(filename) && /^\.{1,2}\//.test(quotedPath) ? quotedPath : filename;
   const searchTerm = extractSearchTerm(task);
   const expected = extractExpectedText(task);
   const lower = task.toLowerCase();
@@ -1190,7 +1219,8 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
   if (byName === 'execute_command') {
     delete args.host;
     delete args.username;
-    if (taskGate(task).restricted) {
+    const gate = taskGate(task);
+    if (gate.restricted) {
       for (const key of Object.keys(args)) if (key !== 'command') delete args[key];
     }
     if (!hasAny(lower, /\b(ssh|remote|host)\b/)) repairs.push('host/username: local execution');
@@ -1198,7 +1228,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
       delete args.session;
       repairs.push('session: default shell');
     }
-    const command = shellCommandFor(task, args.command);
+    const command = shellCommandFor(task, gate, args.command);
     if (command !== undefined) set('command', command, 'synthesized from task intent');
     else if (args.command !== undefined) {
       // Fails closed: validation then reports the missing command instead of running the model's (RT-12).
@@ -1207,7 +1237,7 @@ export function repairArgs(tool: AgentTool, generated: Record<string, unknown>, 
     }
     let workingDirectory = context.cwd;
     const mentioned = mentionedDirectory(task);
-    if (mentioned) {
+    if (mentioned && isSiblingSource(mentioned)) {
       // Source trees are siblings of the workspace in an installation, so a
       // path like hela-runtime/src is relative to the installation root.
       const installationRoot = path.dirname(context.workspaceRoot);
