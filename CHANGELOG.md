@@ -1,3 +1,8 @@
+## [1.6.2] - 2026-12-20
+
+### Fixed
+- Refreshed `flake.nix` `npmDepsHash` for the 1.6.x lockfile so pinned Nix builds of the runtime succeed again (`nix build .`, ecosystem CI "Clean pinned Nix runtime installation"). The 1.6.0/1.6.1 hashes were stale after the version lockfile update.
+
 ## [1.6.1] - 2026-12-20
 
 ### Fixed

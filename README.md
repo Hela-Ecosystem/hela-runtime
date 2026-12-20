@@ -1,6 +1,6 @@
 # HeLa Runtime
 
-> **HeLa Runtime v1.6.1** — an on-demand supervisor that multiplexes HeLa cells behind one stdio or authenticated Streamable HTTP endpoint, with scoped tokens, an admin API and the optional [HeLa Console](https://github.com/Hela-Ecosystem/hela-console) dashboard. Optional companion to the [HeLa MCP Ecosystem](https://github.com/Hela-Ecosystem/hela-mcp-ecosystem).
+> **HeLa Runtime v1.6.2** — an on-demand supervisor that multiplexes HeLa cells behind one stdio or authenticated Streamable HTTP endpoint, with scoped tokens, an admin API and the optional [HeLa Console](https://github.com/Hela-Ecosystem/hela-console) dashboard. Optional companion to the [HeLa MCP Ecosystem](https://github.com/Hela-Ecosystem/hela-mcp-ecosystem).
 
 ![Blotcat plugging MCP server cables into the central AI Hub](https://raw.githubusercontent.com/Hela-Ecosystem/.github/main/profile/hela-logo-1024.png)
 
