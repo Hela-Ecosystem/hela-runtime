@@ -163,8 +163,13 @@ async function main(): Promise<void> {
           limits,
           stateDir: store.dir,
         });
-        await adminApi.start();
-        console.error(`[hela-runtime] admin api on ${opts.adminHost}:${adminApi.boundPort}; token file ${tokenFile}`);
+        try {
+          await adminApi.start();
+          console.error(`[hela-runtime] admin api on ${opts.adminHost}:${adminApi.boundPort}; token file ${tokenFile}`);
+        } catch (adminError) {
+          adminApi = undefined;
+          console.error(`[hela-runtime] admin api unavailable on ${opts.adminHost}:${opts.adminPort}: ${adminError instanceof Error ? adminError.message : 'bind failed'} (continuing without admin api)`);
+        }
       }
     } else {
       await rt.serveStdio();

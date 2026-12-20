@@ -1,3 +1,9 @@
+## [1.6.1] - 2026-12-20
+
+### Fixed
+- A busy admin API port no longer aborts the HTTP runtime: `--admin-port` bind failure logs a warning and the runtime continues serving `/mcp` without the admin API (previously an `EADDRINUSE` on 8091 crashed startup, which also broke local install/doctor HTTP probes when another runtime already held that port).
+- `--no-auth --admin-port 0` local probe launches are verified by the ecosystem installer/doctor (see ecosystem 1.16.4).
+
 ## [1.6.0] - 2026-12-20
 
 ### Added
