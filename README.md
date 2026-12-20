@@ -1,6 +1,6 @@
 # HeLa Runtime
 
-> **HeLa Runtime v1.5.3** — an on-demand supervisor that multiplexes HeLa cells behind one stdio or Streamable HTTP endpoint. Optional companion to the [HeLa MCP Ecosystem](https://github.com/Hela-Ecosystem/hela-mcp-ecosystem).
+> **HeLa Runtime v1.6.0** — an on-demand supervisor that multiplexes HeLa cells behind one stdio or authenticated Streamable HTTP endpoint, with scoped tokens, an admin API and the optional [HeLa Console](https://github.com/Hela-Ecosystem/hela-console) dashboard. Optional companion to the [HeLa MCP Ecosystem](https://github.com/Hela-Ecosystem/hela-mcp-ecosystem).
 
 ![Blotcat plugging MCP server cables into the central AI Hub](https://raw.githubusercontent.com/Hela-Ecosystem/.github/main/profile/hela-logo-1024.png)
 
@@ -57,11 +57,11 @@ Keep the output link for deployed packages as a garbage-collection root. Node de
 ### 3. Run
 ```bash
 node dist/index.js                              # minimal profile (default, 3 cells)
-node dist/index.js --transport http --port 8090   # /mcp and /healthz on one HTTP listener
 HELA_PROFILE=minimal node dist/index.js          # 3 cells only
 HELA_PROFILE=all node dist/index.js              # all 10 cells
 HELA_NAMESPACE_TOOLS=1 node dist/index.js        # opt-in prefixed tool names (hela_<cell>_<tool>)
-HELA_HTTP_PORT=8787 node dist/index.js           # enable HTTP /healthz endpoint
+HELA_HTTP_PORT=8787 node dist/index.js           # enable HTTP /healthz endpoint (stdio transport)
+node dist/index.js --transport http --port 8090  # HTTP /mcp + /healthz (auth on, 127.0.0.1)
 ```
 
 ### 4. Via the Ecosystem Installer
@@ -70,6 +70,34 @@ cd ../hela-mcp-ecosystem
 ./setup.sh --profile dev-workspace --client opencode --runtime --non-interactive
 ```
 This builds all profile cells + the daemon and writes a single-entry client config.
+
+### 5. Hosted mode: auth, admin API and console
+
+HTTP transport is the centralized entry point for a VPS or home server with a domain. Defaults are safe:
+
+- `--transport http` binds `127.0.0.1:8080` and requires `Authorization: Bearer hlk_…` on every `/mcp` POST. Missing/invalid/revoked/expired tokens get `401`.
+- Use `--host 0.0.0.0` (or `HELA_HTTP_HOST`) to listen publicly; put a TLS reverse proxy in front. `--no-auth` is refused on any non-loopback host unless `--allow-insecure-no-auth` (`HELA_ALLOW_INSECURE_NO_AUTH=1`) is given explicitly; that opt-in prints a loud warning and leaves `/mcp` open to anyone who can reach the port. `HELA_AUTH=off` / `--auth=off` behave like `--no-auth`; on a loopback host they need no extra flag.
+- Token format `hlk_<keyId>_<secret>`; only a SHA-256 hash is stored (`<state-dir>/tokens.json`, 0600). Default state dir is `~/.local/state/hela-runtime` (`--state-dir` / `HELA_STATE_DIR`).
+- Scopes: `allowedCells` (null = every cell in the profile) and `allowedRuntimeTools` (null = all runtime tools; list only the `hela.*` tools a token may use, e.g. `hela.pipe`, `hela.catalog.list`). Scope is enforced on `tools/list`, direct `tools/call`, every `hela.pipe` step, and every call the native agent dispatches — not just listing.
+- Per-token limits: 1 MiB body (`HELA_MAX_BODY_BYTES`), 120 requests/min (`HELA_RATE_PER_MINUTE`), 20 concurrent (`HELA_MAX_CONCURRENT`); over limit returns `413`/`429` with `Retry-After`.
+- `/healthz` on an auth-enabled listener returns `{ "status": "ok" }` only unless the request carries a valid bearer; the full payload (version, profile, counters, cells) needs auth.
+- `--admin-port` (default `8091`, `0` disables; `HELA_ADMIN_PORT`) serves the local admin API. It binds `127.0.0.1` by default (`--admin-host` only for private container networks). A random 256-bit admin token is written to `<state-dir>/admin.token` (0600), or set `HELA_ADMIN_TOKEN`.
+- The Mitosis internal callback endpoint stays loopback + random capability path and does not accept user tokens.
+- Stdio transport is unchanged: no token required, the parent process is the boundary.
+
+Create a client token without the console:
+
+```bash
+curl -s -X POST http://127.0.0.1:8091/admin/v1/tokens \
+  -H "x-admin-token: $(cat ~/.local/state/hela-runtime/admin.token)" \
+  -H 'content-type: application/json' \
+  -d '{"label":"laptop","allowedCells":["hela-membrane","hela-genome"],"allowedRuntimeTools":["hela.pipe"]}'
+# returns {"ok":true,"token":"hlk_…","record":{…}}; the token is shown once
+```
+
+Then point the client at `http://127.0.0.1:8090/mcp` with `Authorization: Bearer hlk_…`. Admin API endpoints (status, cells, catalog, config, health, tokens, audit, logs/SSE, cell restart, invoke, updates check/apply) are documented in `todo.md` §15.6.
+
+The **HeLa Console** (`../hela-console`) is the browser control plane: single-admin login (scrypt password, optional TOTP, sessions, CSRF), tokens with presets, overview/cells, catalog, playground with confirm-gated destructive calls, logs/audit, updates and settings — styled as a Swiss Archival dashboard. It talks only to the admin API. For Docker Compose + Caddy TLS deployment see [`deploy/README.md`](deploy/README.md).
 
 ---
 

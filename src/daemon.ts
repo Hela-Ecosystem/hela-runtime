@@ -26,6 +26,18 @@ import { ManifestStore } from './manifest.js';
 import { NativeNeedleAgent, PermissionVeto, scoreTools, type AgentContext, type AgentTool, type CallPermit } from './agent.js';
 import { VERSION } from './version.js';
 import { classifyToolResult, degradationReasons } from './outcome.js';
+import type { AuditEvent } from './control-store.js';
+import {
+  DEFAULT_AUTH,
+  ScopeDeniedError,
+  currentAuth,
+  normalizeRuntimeToolName,
+  runWithAuth,
+  scopeAllowsCell,
+  scopeAllowsRuntimeTool,
+  type AuthContext,
+  type TokenScope,
+} from './scope.js';
 import {
   loadProfileContext,
   PROFILE_PROMPT_NAME,
@@ -47,6 +59,18 @@ export interface RuntimeOptions {
   maxRestartAttempts?: number;
   /** Port for the optional HTTP health server; 0 disables it (defaults to HELA_HTTP_PORT). */
   httpHealthPort?: number;
+  /** Sink for structured tool/denied/auth audit events (no arguments or secrets). */
+  audit?: (event: AuditEvent) => void;
+}
+
+export interface RuntimeEvent {
+  ts: string;
+  cell: string;
+  event: string;
+  ok: boolean;
+  tool?: string;
+  durationMs?: number;
+  error?: string;
 }
 
 type CellMetrics = { starts: number; restarts: number; failures: number; toolCalls: number; totalMs: number; maxMs: number };
@@ -161,6 +185,8 @@ export class HelaRuntime {
   nativeAgentEnabled = process.env.HELA_NATIVE_AGENT !== 'false';
   nativeAgentReady = false;
   private metrics = new Map<string, CellMetrics>();
+  private eventLog: RuntimeEvent[] = [];
+  private eventSubscribers = new Set<(event: RuntimeEvent) => void>();
 
   constructor(private readonly options: RuntimeOptions = {}) {
     this.root = options.root ?? ecosystemRoot();
@@ -190,10 +216,32 @@ export class HelaRuntime {
         catalog.push({ name: exposed, cell: cellKey, realName: tool.name, description: tool.description, inputSchema: tool.inputSchema, annotations: tool.annotations });
       }
     }
-    return catalog;
+    const scope = currentAuth()?.scope;
+    if (!scope) return catalog;
+    return catalog.filter((tool) => tool.cell === RUNTIME_UPDATE_CELL
+      ? scopeAllowsRuntimeTool(scope, normalizeRuntimeToolName(tool.realName) ?? tool.realName)
+      : scopeAllowsCell(scope, tool.cell));
   }
 
   async executeAgentTool(tool: AgentTool, args: Record<string, unknown>, permits: CallPermit): Promise<unknown> {
+    const auth = currentAuth();
+    if (auth?.scope) {
+      const allowed = tool.cell === RUNTIME_UPDATE_CELL
+        ? scopeAllowsRuntimeTool(auth.scope, normalizeRuntimeToolName(tool.realName) ?? tool.realName)
+        : scopeAllowsCell(auth.scope, tool.cell);
+      if (!allowed) {
+        this.options.audit?.({
+          ts: new Date().toISOString(),
+          kind: 'denied',
+          tokenId: auth.tokenId,
+          cell: tool.cell === RUNTIME_UPDATE_CELL ? undefined : tool.cell,
+          tool: tool.realName,
+          ok: false,
+          error: 'scope_denied',
+        });
+        throw new ScopeDeniedError(tool.cell === RUNTIME_UPDATE_CELL ? 'runtime' : 'cell', tool.cell === RUNTIME_UPDATE_CELL ? tool.realName : tool.cell);
+      }
+    }
     const check = (realName: string, annotations: AgentTool['annotations']): void => {
       if (!permits({ realName, annotations }, args)) throw new PermissionVeto(`Tool ${tool.name} is not permitted for this task`);
     };
@@ -530,18 +578,7 @@ export class HelaRuntime {
           return;
         }
         if (req.url === '/healthz') {
-          const ready = this.isReady();
-          const status = {
-            status: 'ok', liveness: 'live', readiness: ready ? 'ready' : 'not_ready', ready,
-            version: VERSION,
-            ...passiveHealthFields(),
-            profile: this.profile ?? 'all',
-            counters: this.metricsSnapshot(),
-            cells: [...this.specs.keys()].map((id) => {
-              const cell = this.cells.get(id);
-              return { id, ready: cell?.ready ?? false, tools: cell?.tools.size ?? (this.cachedManifest[id]?.length ?? 0), manifestSource: this.manifestSources.get(id) ?? 'missing' };
-            }),
-          };
+          const status = this.healthSnapshot();
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(status));
         } else {
@@ -572,19 +609,84 @@ export class HelaRuntime {
   }
 
   private logEvent(cell: string, event: string, ok: boolean, tool?: string, durationMs?: number, error?: string): void {
-    console.error(JSON.stringify({ ts: new Date().toISOString(), cell: safeLabel(cell), event, ...(tool ? { tool: safeLabel(tool) } : {}), ...(durationMs === undefined ? {} : { durationMs }), ok, ...(error ? { error: safeLabel(error) } : {}) }));
+    const entry: RuntimeEvent = {
+      ts: new Date().toISOString(),
+      cell: safeLabel(cell),
+      event,
+      ok,
+      ...(tool ? { tool: safeLabel(tool) } : {}),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(error ? { error: safeLabel(error) } : {}),
+    };
+    this.eventLog.push(entry);
+    if (this.eventLog.length > 1000) this.eventLog.splice(0, this.eventLog.length - 1000);
+    for (const subscriber of this.eventSubscribers) {
+      try { subscriber(entry); } catch { /* a broken console stream must not affect the runtime */ }
+    }
+    console.error(JSON.stringify(entry));
+  }
+
+  recentEvents(filter: { cell?: string; since?: string; limit?: number } = {}): RuntimeEvent[] {
+    let events = this.eventLog;
+    if (filter.cell) {
+      const cell = filter.cell.startsWith('hela-') ? filter.cell : `hela-${filter.cell}`;
+      events = events.filter((event) => event.cell === cell || event.cell === filter.cell);
+    }
+    if (filter.since) {
+      const sinceMs = Date.parse(filter.since);
+      if (Number.isFinite(sinceMs)) events = events.filter((event) => Date.parse(event.ts) > sinceMs);
+    }
+    const limit = Math.max(1, Math.min(1000, Math.floor(filter.limit ?? 200)));
+    return events.slice(-limit).reverse();
+  }
+
+  subscribeEvents(subscriber: (event: RuntimeEvent) => void): () => void {
+    this.eventSubscribers.add(subscriber);
+    return () => { this.eventSubscribers.delete(subscriber); };
   }
 
   private async invokeTool<T>(cell: string, tool: string, invoke: () => Promise<T>): Promise<T> {
+    const auth = currentAuth();
+    if (auth?.scope) {
+      const runtimeTool = cell === RUNTIME_UPDATE_CELL;
+      const canonical = normalizeRuntimeToolName(tool) ?? tool;
+      const allowed = runtimeTool ? scopeAllowsRuntimeTool(auth.scope, canonical) : scopeAllowsCell(auth.scope, cell);
+      if (!allowed) {
+        this.options.audit?.({
+          ts: new Date().toISOString(),
+          kind: 'denied',
+          tokenId: auth.tokenId,
+          cell: runtimeTool ? undefined : cell,
+          tool: runtimeTool ? canonical : tool,
+          ok: false,
+          error: 'scope_denied',
+        });
+        throw new ScopeDeniedError(runtimeTool ? 'runtime' : 'cell', runtimeTool ? canonical : cell);
+      }
+    }
     const started = performance.now();
     let ok = false;
+    let failure: unknown;
     try { const result = await invoke(); ok = true; return result; }
-    catch (error) { this.metric(cell).failures++; throw error; }
+    catch (error) { ok = false; failure = error; this.metric(cell).failures++; throw error; }
     finally {
       const durationMs = Math.round(performance.now() - started);
       const counters = this.metric(cell);
       counters.toolCalls++; counters.totalMs += durationMs; counters.maxMs = Math.max(counters.maxMs, durationMs);
       this.logEvent(cell, 'tool', ok, tool, durationMs, ok ? undefined : 'tool invocation failed');
+      if (this.options.audit) {
+        const errorName = failure instanceof Error ? safeLabel(failure.name) : failure === undefined ? undefined : 'Error';
+        this.options.audit({
+          ts: new Date().toISOString(),
+          kind: 'tool',
+          ...(auth?.tokenId ? { tokenId: auth.tokenId } : {}),
+          cell: cell === RUNTIME_UPDATE_CELL ? undefined : cell,
+          tool: cell === RUNTIME_UPDATE_CELL ? (normalizeRuntimeToolName(tool) ?? tool) : tool,
+          ok,
+          durationMs,
+          ...(ok ? {} : { error: errorName ?? 'Error' }),
+        });
+      }
     }
   }
 
@@ -624,7 +726,7 @@ export class HelaRuntime {
     return classifyToolResult(res);
   }
 
-  private async runPipe(args: Record<string, unknown>): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
+  private async runPipe(args: Record<string, unknown>): Promise<CallToolResult> {
     const steps = Array.isArray(args?.steps) ? args.steps : [];
     const onError = args?.onError === 'continue' ? 'continue' : 'stop';
     const results: Record<string, unknown>[] = [];
@@ -733,7 +835,7 @@ export class HelaRuntime {
     };
   }
 
-  private jsonResult(value: unknown): { content: Array<{ type: string; text: string }>; isError?: boolean } {
+  private jsonResult(value: unknown): CallToolResult {
     const failed = Boolean(value && typeof value === 'object' && (value as Record<string, unknown>).ok === false);
     return {
       content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -958,7 +1060,122 @@ export class HelaRuntime {
     return this.toolToCell.get(name);
   }
 
-  attachHandlers(server: Server): void {
+  /** Canonical runtime-tool name when this exposed name belongs to the runtime rather than a cell. */
+  runtimeCanonicalName(name: string): string | undefined {
+    if (name === 'hela.pipe' || name === 'hela.update.check' || name === 'hela.update.apply') return name;
+    if (this.nativeAgentEnabled && this.nativeAgentReady) {
+      if (name === 'agent_run' || name === 'hela.agent.run') return 'hela.agent.run';
+      if (name === 'hela.agent.plan' || name === 'hela.catalog.list' || name === 'hela.catalog.search') return name;
+    }
+    return undefined;
+  }
+
+  scopeAllowsExposedTool(scope: TokenScope | null | undefined, name: string): boolean {
+    if (!scope) return true;
+    const runtimeName = this.runtimeCanonicalName(name);
+    if (runtimeName) return scopeAllowsRuntimeTool(scope, runtimeName);
+    const cell = this.routedCell(name);
+    if (!cell) return false;
+    return scopeAllowsCell(scope, cell);
+  }
+
+  cellForExposedTool(name: string): string {
+    return this.runtimeCanonicalName(name) ? RUNTIME_UPDATE_CELL : (this.routedCell(name) ?? RUNTIME_UPDATE_CELL);
+  }
+
+  healthSnapshot(): Record<string, unknown> {
+    const ready = this.isReady();
+    return {
+      status: 'ok',
+      liveness: 'live',
+      readiness: ready ? 'ready' : 'not_ready',
+      ready,
+      version: VERSION,
+      ...passiveHealthFields(),
+      profile: this.profile ?? 'all',
+      namespaced: this.namespaced,
+      counters: this.metricsSnapshot(),
+      cells: [...this.specs.keys()].map((id) => {
+        const cell = this.cells.get(id);
+        return {
+          id,
+          ready: cell?.ready ?? false,
+          tools: cell?.tools.size ?? (this.cachedManifest[id]?.length ?? 0),
+          manifestSource: this.manifestSources.get(id) ?? 'missing',
+        };
+      }),
+    };
+  }
+
+  cellsSnapshot(): Array<Record<string, unknown>> {
+    return [...this.specs.keys()].map((id) => {
+      const cell = this.cells.get(id);
+      const counters: CellMetrics = this.metrics.get(id) ?? { starts: 0, restarts: 0, failures: 0, toolCalls: 0, totalMs: 0, maxMs: 0 };
+      const state = cell?.ready ? 'running'
+        : this.deadCells.has(id) ? 'crashed'
+          : (this.booting.has(id) || this.bootTasks.has(id)) ? 'starting'
+            : 'not_started';
+      return {
+        id,
+        state,
+        ready: cell?.ready ?? false,
+        tools: cell?.tools.size ?? (this.cachedManifest[id]?.length ?? 0),
+        manifestSource: this.manifestSources.get(id) ?? 'missing',
+        counters: {
+          ...counters,
+          avgMs: counters.toolCalls ? Math.round(counters.totalMs / counters.toolCalls) : 0,
+        },
+      };
+    });
+  }
+
+  catalogSnapshot(): Array<{
+    name: string;
+    cell: string;
+    realName: string;
+    description: string | null;
+    live: boolean;
+    annotations?: AgentTool['annotations'];
+    inputSchema?: unknown;
+  }> {
+    return this.listedTools().map((tool) => {
+      const runtimeName = this.runtimeCanonicalName(tool.name);
+      const cell = runtimeName ? RUNTIME_UPDATE_CELL : (this.routedCell(tool.name) ?? RUNTIME_UPDATE_CELL);
+      const realName = runtimeName ?? this.toolToReal.get(tool.name) ?? tool.name;
+      const live = runtimeName ? true : Boolean(this.cells.get(cell)?.ready);
+      const cached = runtimeName ? undefined : this.cachedManifest[cell]?.find((candidate) => candidate.name === realName);
+      return {
+        name: tool.name,
+        cell,
+        realName,
+        description: tool.description ?? null,
+        live,
+        ...(cached?.annotations ? { annotations: cached.annotations } : {}),
+        inputSchema: tool.inputSchema,
+      };
+    });
+  }
+
+  /** Operator action: stop a running cell so it boots lazily on the next call; clears crash/backoff state. */
+  async restartCell(cellId: string): Promise<{ ok: boolean; cell: string; wasRunning: boolean; state: string; error?: string }> {
+    const id = cellId.startsWith('hela-') ? cellId : `hela-${cellId}`;
+    if (!this.specs.has(id)) return { ok: false, cell: cellId, wasRunning: false, state: 'unknown', error: `Unknown cell: ${cellId}` };
+    const cell = this.cells.get(id);
+    const wasRunning = Boolean(cell);
+    if (cell) {
+      for (const [tn, ck] of this.toolToCell) if (ck === id) { this.toolToCell.delete(tn); this.toolToReal.delete(tn); }
+      this.cells.delete(id);
+      await shutdownCell(cell);
+    }
+    const timer = this.restartTimers.get(id);
+    if (timer) { clearTimeout(timer); this.restartTimers.delete(id); }
+    this.deadCells.delete(id);
+    this.restartAttempts.delete(id);
+    this.logEvent(id, 'restart-requested', true);
+    return { ok: true, cell: id, wasRunning, state: this.cells.get(id)?.ready ? 'running' : 'not_started' };
+  }
+
+  attachHandlers(server: Server, auth?: AuthContext | null): void {
     server.setRequestHandler(ListResourcesRequestSchema, async () => ({
       resources: [{
         uri: PROFILE_RESOURCE_URI,
@@ -1010,67 +1227,94 @@ export class HelaRuntime {
       };
     });
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: this.listedTools() }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const scope = auth?.scope ?? null;
+      const tools = this.listedTools();
+      return { tools: scope ? tools.filter((tool) => this.scopeAllowsExposedTool(scope, tool.name)) : tools };
+    });
 
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const name = req.params.name;
       const args = req.params.arguments ?? {};
-      if (this.stopping) return { content: [{ type: 'text', text: 'Runtime is shutting down' }], isError: true };
-      const refusal = passiveRefusal(name, this.routedCell(name), this.filteredTools);
-      if (refusal) return { content: [{ type: 'text', text: JSON.stringify(refusal, null, 2) }], isError: true };
-
-      if (name === UPDATE_CHECK_TOOL || name === UPDATE_APPLY_TOOL) {
-        return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.executeRuntimeUpdate(name, args)));
-      }
-
-      if (this.nativeAgentEnabled && this.nativeAgentReady && this.nativeAgent) {
-        if (name === 'agent_run' || name === 'hela.agent.run') {
-          return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.nativeAgent!.run(args)));
-        }
-        if (name === 'hela.agent.plan') {
-          return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.nativeAgent!.plan(args)));
-        }
-        if (name === 'hela.catalog.list') {
-          return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, async () => this.catalogList(args)));
-        }
-        if (name === 'hela.catalog.search') {
-          return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, async () => this.catalogSearch(args)));
-        }
-      }
-      if (name === 'hela.pipe') {
-        return await this.runPipe(args);
-      }
-      const legacyAgentKnown = this.cells.get('hela-mitosis')?.tools.has('agent_run')
-        || this.cachedManifest['hela-mitosis']?.some((tool) => tool.name === 'agent_run');
-      const cellKey = this.toolToCell.get(name)
-        ?? (name === 'hela.agent.run' && !this.nativeAgentReady && legacyAgentKnown ? 'hela-mitosis' : undefined);
-      if (!cellKey || !this.specs.has(cellKey)) {
-        throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
-      }
-      let cell = this.cells.get(cellKey);
-      if ((!cell || !cell.ready) && this.specs.has(cellKey)) {
-        cell = await this.ensureCell(cellKey);
-      }
-      if (!cell || !cell.ready) {
-        if (this.deadCells.has(cellKey)) {
-          throw new McpError(ErrorCode.MethodNotFound, `Cell ${cellKey} is unavailable (-32601)`);
-        }
-        return { content: [{ type: 'text', text: `Cell not ready: ${cellKey}` }], isError: true };
-      }
-      const targetName = name === 'hela.agent.run' && !this.nativeAgentReady
-        ? 'agent_run'
-        : (this.toolToReal.get(name) ?? name);
-      if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
-      const timeout = name === 'hela.agent.run' && !this.nativeAgentReady
-        ? this.options.agentTimeoutMs ?? 120000
-        : this.options.toolTimeoutMs ?? 60000;
-      try {
-        return await this.invokeTool(cellKey, targetName, () => callTool(cell!, targetName, args, timeout)) as CallToolResult;
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };
-      }
+      return runWithAuth(auth ?? DEFAULT_AUTH, () => this.callToolRuntime(name, args));
     });
+  }
+
+  /** Dispatch one tool call through the runtime surface; scope and audit come from the async auth context. */
+  async callToolRuntime(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+    const auth = currentAuth();
+    const scope = auth?.scope ?? null;
+    if (this.stopping) return { content: [{ type: 'text', text: 'Runtime is shutting down' }], isError: true };
+    if (scope && !this.scopeAllowsExposedTool(scope, name)) {
+      const cell = this.cellForExposedTool(name);
+      this.options.audit?.({
+        ts: new Date().toISOString(),
+        kind: 'denied',
+        ...(auth?.tokenId ? { tokenId: auth.tokenId } : {}),
+        cell: cell === RUNTIME_UPDATE_CELL ? undefined : cell,
+        tool: name,
+        ok: false,
+        error: 'scope_denied',
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'SCOPE_DENIED', error: `Tool ${name} is outside this token's scope` }, null, 2) }],
+        isError: true,
+      };
+    }
+    const refusal = passiveRefusal(name, this.routedCell(name), this.filteredTools);
+    if (refusal) return { content: [{ type: 'text', text: JSON.stringify(refusal, null, 2) }], isError: true };
+
+    if (name === UPDATE_CHECK_TOOL || name === UPDATE_APPLY_TOOL) {
+      return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.executeRuntimeUpdate(name, args)));
+    }
+
+    if (this.nativeAgentEnabled && this.nativeAgentReady && this.nativeAgent) {
+      if (name === 'agent_run' || name === 'hela.agent.run') {
+        return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.nativeAgent!.run(args)));
+      }
+      if (name === 'hela.agent.plan') {
+        return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, () => this.nativeAgent!.plan(args)));
+      }
+      if (name === 'hela.catalog.list') {
+        return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, async () => this.catalogList(args)));
+      }
+      if (name === 'hela.catalog.search') {
+        return this.jsonResult(await this.invokeTool(RUNTIME_UPDATE_CELL, name, async () => this.catalogSearch(args)));
+      }
+    }
+    if (name === 'hela.pipe') {
+      return await this.runPipe(args);
+    }
+    const legacyAgentKnown = this.cells.get('hela-mitosis')?.tools.has('agent_run')
+      || this.cachedManifest['hela-mitosis']?.some((tool) => tool.name === 'agent_run');
+    const cellKey = this.toolToCell.get(name)
+      ?? (name === 'hela.agent.run' && !this.nativeAgentReady && legacyAgentKnown ? 'hela-mitosis' : undefined);
+    if (!cellKey || !this.specs.has(cellKey)) {
+      throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
+    }
+    let cell = this.cells.get(cellKey);
+    if ((!cell || !cell.ready) && this.specs.has(cellKey)) {
+      cell = await this.ensureCell(cellKey);
+    }
+    if (!cell || !cell.ready) {
+      if (this.deadCells.has(cellKey)) {
+        throw new McpError(ErrorCode.MethodNotFound, `Cell ${cellKey} is unavailable (-32601)`);
+      }
+      return { content: [{ type: 'text', text: `Cell not ready: ${cellKey}` }], isError: true };
+    }
+    const targetName = name === 'hela.agent.run' && !this.nativeAgentReady
+      ? 'agent_run'
+      : (this.toolToReal.get(name) ?? name);
+    if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
+    const timeout = name === 'hela.agent.run' && !this.nativeAgentReady
+      ? this.options.agentTimeoutMs ?? 120000
+      : this.options.toolTimeoutMs ?? 60000;
+    try {
+      return await this.invokeTool(cellKey, targetName, () => callTool(cell!, targetName, args, timeout)) as CallToolResult;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };
+    }
   }
 
   async serveStdio(): Promise<void> {

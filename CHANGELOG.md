@@ -1,3 +1,21 @@
+## [1.6.0] - 2026-12-20
+
+### Added
+- Hosted HTTP control plane: bearer-token authentication on `/mcp` (`hlk_<keyId>_<secret>`, SHA-256 hash stored at rest in `tokens.json` 0600 under the state dir, default `~/.local/state/hela-runtime` via `--state-dir` / `HELA_STATE_DIR`). Tokens support labels, expiry, revocation, `allowedCells` and `allowedRuntimeTools` scopes (null = all in profile). Scope is enforced on `tools/list`, direct `tools/call`, every `hela.pipe` step and native-agent dispatch, plus `agentCatalog` filtering. Revocation and expiry take effect on the next request; raw tokens and tool arguments never reach logs or audit rows.
+- Per-token limits: `HELA_MAX_BODY_BYTES` (default 1 MiB, `413`), `HELA_RATE_PER_MINUTE` (default 120, `429` + `Retry-After`), `HELA_MAX_CONCURRENT` (default 20, `429`).
+- Local admin API (`--admin-port`, default 8091, `0` disables; `--admin-host`, default `127.0.0.1`; authenticated with `X-Admin-Token` from `<state-dir>/admin.token` 0600 or `HELA_ADMIN_TOKEN`): status, health, cells, config, catalog (search/cell/limit/cursor), token CRUD, audit, logs, SSE events, cell restart, tool invoke with destructive-call confirmation, updates check/apply.
+- Runtime event ring buffer and subscribers; per-cell counters, `healthSnapshot()`, `cellsSnapshot()`, `catalogSnapshot()` and `restartCell()` backing the admin API and `/healthz` detail.
+- `deploy/` Docker Compose + Caddy TLS recipe for runtime + console + domain (see `deploy/README.md`).
+- `--allow-insecure-no-auth` (`HELA_ALLOW_INSECURE_NO_AUTH=1`): explicit, warned opt-in for running `--no-auth` on a non-loopback host for compatibility with older open HTTP deployments.
+
+### Changed
+- HTTP transport now binds `127.0.0.1` by default (was `0.0.0.0`) and requires bearer auth by default. `--no-auth` / `HELA_AUTH=off` / `--auth=off` are accepted on loopback, and refused on any non-loopback host unless `--allow-insecure-no-auth` is given. Stdio transport is unchanged and requires no token.
+- `/healthz` on an auth-enabled HTTP listener returns only `{"status":"ok"}` without a valid bearer; the detailed payload (version, profile, counters, cells) needs `Authorization: Bearer …`.
+- The Mitosis internal callback endpoint stays loopback-only with a random capability path and does not accept user tokens.
+
+### Tests
+- `tests/auth-control.test.mjs`: control store hashing/revocation/expiry/audit redaction, 401/health gating/path guards, 413/429 limits, scoped list/direct/pipe dispatch with denied audit, revocation, admin API lifecycle/invoke/confirmation/updates, SSE stream, CLI non-loopback refusal, insecure opt-in, and CLI admin token file (10 tests; full suite 425).
+
 ## [1.5.4] - 2026-12-15
 
 ### Fixed

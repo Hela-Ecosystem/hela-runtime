@@ -105,7 +105,7 @@ function freePort() {
 test('HTTP transport owns HELA_HTTP_PORT instead of colliding with the daemon health server (ISS-50)', { timeout: 20000 }, async t => {
   const box = sandbox(t);
   const port = await freePort();
-  const { child, stderr } = spawnRuntime(t, { ...box.env, HELA_HTTP_PORT: String(port) }, ['--transport', 'http', '--port', String(port)]);
+  const { child, stderr } = spawnRuntime(t, { ...box.env, HELA_HTTP_PORT: String(port) }, ['--transport', 'http', '--port', String(port), '--no-auth', '--admin-port', '0']);
   let response;
   for (let i = 0; i < 100; i += 1) {
     try {

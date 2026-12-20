@@ -1,0 +1,19 @@
+{$DOMAIN} {
+	encode zstd gzip
+
+	# MCP clients: /mcp requires a bearer token issued by the console.
+	handle /mcp* {
+		reverse_proxy runtime:8787
+	}
+
+	# Public health is minimal; a valid bearer gets the detailed payload.
+	handle /healthz {
+		reverse_proxy runtime:8787
+	}
+
+	# Everything else is the console UI/API (its own login + CSRF), including
+	# the authenticated admin proxy. The runtime admin API (8091) is never routed.
+	handle {
+		reverse_proxy console:8092
+	}
+}

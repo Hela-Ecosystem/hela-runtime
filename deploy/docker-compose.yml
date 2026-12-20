@@ -1,0 +1,71 @@
+services:
+  runtime:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      HELA_ECOSYSTEM_ROOT: /ecosystem
+      HELA_PROFILE: ${HELA_PROFILE:-dev-workspace}
+      HELA_STATE_DIR: /data
+      HELA_ADMIN_TOKEN: ${HELA_ADMIN_TOKEN:?set HELA_ADMIN_TOKEN in .env}
+      HELA_ADMIN_HOST: 0.0.0.0
+      HELA_MAX_BODY_BYTES: ${HELA_MAX_BODY_BYTES:-1048576}
+      HELA_RATE_PER_MINUTE: ${HELA_RATE_PER_MINUTE:-120}
+      HELA_MAX_CONCURRENT: ${HELA_MAX_CONCURRENT:-20}
+    command: ["node", "dist/index.js", "--transport", "http", "--host", "0.0.0.0", "--port", "8787", "--admin-host", "0.0.0.0", "--admin-port", "8091"]
+    volumes:
+      - hela-data:/data
+      - ../../hela-mcp-ecosystem:/ecosystem:ro
+    expose:
+      - "8787"
+      - "8091"
+    networks:
+      - hela-internal
+
+  console:
+    build:
+      context: ../../hela-console
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - runtime
+    environment:
+      HELA_STATE_DIR: /data
+      HELA_CONSOLE_HOST: 0.0.0.0
+      HELA_ADMIN_URL: http://runtime:8091
+      HELA_ADMIN_TOKEN: ${HELA_ADMIN_TOKEN:?set HELA_ADMIN_TOKEN in .env}
+      HELA_CONSOLE_TRUST_PROXY: "1"
+      HELA_CONSOLE_COOKIE_SECURE: "1"
+    volumes:
+      - hela-data:/data
+    expose:
+      - "8092"
+    networks:
+      - hela-internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - runtime
+      - console
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - hela-internal
+
+volumes:
+  hela-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  hela-internal:
