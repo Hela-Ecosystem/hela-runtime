@@ -1,3 +1,15 @@
+## [1.6.3] - 2026-12-24
+
+### Fixed
+- A `tools/call` that exceeds its call timeout no longer kills the cell. The runtime sends `notifications/cancelled`, rejects only that request, and probes the cell with MCP `ping` (bounded to `min(timeout, 5s)`); only a cell that fails to answer the ping is recycled. Timeouts on other methods (initialize, tools/list) still recycle it.
+- Per-call timeout honours a numeric `timeout` or `timeoutMs` argument only when the live tool schema declares it (`number` or `integer`), plus 5 s grace, capped at 615 s (300 s for native-agent calls). Absent, zero, invalid, or undeclared values keep the base timeout. `hela-nucleus` `execute_command` accepting up to 600000 ms no longer races the 60 s default. Applied to direct calls, `hela.pipe` steps, and native-agent dispatch.
+- Successful tool calls reset the per-cell restart budget, so spaced restarts over a daemon's lifetime no longer mark a healthy cell dead after three attempts.
+- Cell tool routes persist through crash windows and dead state instead of being deleted on restart; routes are replaced only by what a successful boot lists (`registerRoutes` keeps the existing owner on duplicate exposed names). `POST /admin/v1/cells/:id/restart` now revives a dead cell without restarting the daemon, and the restart window reports `Cell not ready` rather than `Unknown tool`.
+- The native agent no longer retries timed-out shell/exec tools (`execute_command`, `shell_exec`, `session_spawn`, `agent_spawn`, etc.) as transient reads, avoiding duplicate long-running commands.
+
+### Tests
+- Updated timeout supervision tests for the new semantics and added regressions for declared/capped timeouts, cancellation plus ping-probe recycling, restart-window `not ready`, lifetime restart-budget reset, dead-cell revival (flat and namespaced), and no transient retry for shell tools. Full suite: 433/433.
+
 ## [1.6.2] - 2026-12-20
 
 ### Fixed

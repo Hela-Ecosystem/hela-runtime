@@ -12,6 +12,14 @@ log('spawn');
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   const request = JSON.parse(line);
+  if (request.method === 'ping') {
+    if (mode !== 'ping-hang') send(request.id, {});
+    return;
+  }
+  if (request.method === 'notifications/cancelled') {
+    appendFileSync(logFile, JSON.stringify({ event: 'cancelled', pid: process.pid, requestId: request.params?.requestId }) + '\n');
+    return;
+  }
   if (request.method === 'initialize') {
     log('initialize');
     if (mode === 'boot-hang') return;
@@ -28,7 +36,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (request.method === 'tools/list' && mode === 'paged-loop') {
     send(request.id, { tools: [{ name: 'echo', inputSchema: { type: 'object' } }], nextCursor: 'again' });
   } else if (request.method === 'tools/list') {
-    send(request.id, { tools: ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'].map((name) => ({ name, inputSchema: { type: 'object' } })) });
+    send(request.id, { tools: ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'].map((name) => ({
+      name,
+      inputSchema: name === 'summarize'
+        ? { type: 'object', properties: { text: { type: 'string' }, timeout: { type: 'number' }, delayMs: { type: 'number' } } }
+        : { type: 'object' },
+    })) });
     if (mode === 'crash-loop') setTimeout(() => process.exit(17), 30);
   } else if (request.method === 'tools/call') {
     const { name, arguments: args } = request.params;
@@ -48,7 +61,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
     if (name === 'summarize') {
-      send(request.id, { content: [{ type: 'text', text: JSON.stringify({ success: true, got: args?.text ?? null, prev: args?.prev ?? null }) }] });
+      const reply = () => send(request.id, { content: [{ type: 'text', text: JSON.stringify({ success: true, got: args?.text ?? null, prev: args?.prev ?? null }) }] });
+      if (typeof args?.delayMs === 'number' && args.delayMs > 0) setTimeout(reply, args.delayMs);
+      else reply();
       return;
     }
     send(request.id, { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, name }) }] });

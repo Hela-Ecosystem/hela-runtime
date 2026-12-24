@@ -154,6 +154,11 @@ function manifestPath(): string {
   return path.join(dir, 'manifest.json');
 }
 
+const TIMEOUT_GRACE_MS = 5000;
+const MAX_TOOL_TIMEOUT_MS = 615000;
+/** The native agent's own execution budget tops out here. */
+const AGENT_TOOL_TIMEOUT_MS = 300000;
+
 export class HelaRuntime {
   root: string;
   profile: string | null;
@@ -257,7 +262,27 @@ export class HelaRuntime {
     if (!live) throw new Error(`Tool ${tool.name} is not registered on ${tool.cell}`);
     // The catalog may come from a cached manifest; the cell that is about to run the call has the last word.
     check(realName, live.annotations);
-    return this.invokeTool(tool.cell, realName, () => callTool(cell!, realName, args, this.options.toolTimeoutMs ?? 60000));
+    return this.invokeTool(tool.cell, realName, () => callTool(cell!, realName, args,
+      this.callTimeout(cell!, realName, args, this.options.toolTimeoutMs ?? 60000, AGENT_TOOL_TIMEOUT_MS)));
+  }
+
+  /**
+   * Per-call timeout: honour a numeric `timeout` or `timeoutMs` argument only when the
+   * live tool schema declares it (e.g. hela-nucleus execute_command accepts up to
+   * 600000 ms), plus five seconds of grace. Never shorter than the configured base;
+   * absent, zero, invalid or undeclared values keep the base timeout.
+   */
+  private callTimeout(cell: CellHandle, tool: string, args: Record<string, unknown>, baseMs: number, ceilingMs = MAX_TOOL_TIMEOUT_MS): number {
+    const properties = cell.tools.get(tool)?.inputSchema?.properties as Record<string, { type?: unknown }> | undefined;
+    let requested = 0;
+    for (const key of ['timeout', 'timeoutMs']) {
+      const value = args[key];
+      const declared = properties?.[key]?.type;
+      if ((declared === 'number' || declared === 'integer') && typeof value === 'number' && Number.isFinite(value)) {
+        requested = Math.max(requested, value);
+      }
+    }
+    return requested > 0 ? Math.max(baseMs, Math.min(requested + TIMEOUT_GRACE_MS, ceilingMs)) : baseMs;
   }
 
   private updateControllerPath(): string {
@@ -437,12 +462,7 @@ export class HelaRuntime {
       this.logEvent(spec.id, 'start', true);
       this.cellStartupMs.set(spec.id, performance.now() - started);
       this.deadCells.delete(spec.id);
-      const cellShort = spec.id.replace(/^hela-/, '');
-      for (const toolName of handle.tools.keys()) {
-        const exposed = this.namespaced ? `hela_${cellShort}_${toolName}` : toolName;
-        this.toolToCell.set(exposed, handle.key);
-        this.toolToReal.set(exposed, toolName);
-      }
+      this.registerRoutes(handle.key, handle.tools.keys());
 
       const onExit = () => {
         if (this.stopping || this.cells.get(spec.id) !== handle) return;
@@ -465,17 +485,28 @@ export class HelaRuntime {
     }
   }
 
+  /** Routes outlive a crashed or dead cell and are replaced only by what its next boot lists. */
+  private registerRoutes(cellKey: string, toolNames: Iterable<string>): void {
+    for (const [exposed, owner] of this.toolToCell) {
+      if (owner === cellKey) { this.toolToCell.delete(exposed); this.toolToReal.delete(exposed); }
+    }
+    const short = cellKey.replace(/^hela-/, '');
+    for (const name of toolNames) {
+      const exposed = this.namespaced ? `hela_${short}_${name}` : name;
+      const owner = this.toolToCell.get(exposed);
+      if (owner) { console.error(`[hela-runtime] duplicate tool ${exposed}: ${cellKey} ignored, ${owner} keeps it`); continue; }
+      this.toolToCell.set(exposed, cellKey);
+      this.toolToReal.set(exposed, name);
+    }
+  }
+
   private scheduleRestart(spec: CellSpec): void {
     if (this.stopping || this.restartTimers.has(spec.id) || this.deadCells.has(spec.id)) return;
     const attempts = this.restartAttempts.get(spec.id) ?? 0;
     if (attempts >= (this.options.maxRestartAttempts ?? 3)) {
       console.error(`[hela-runtime] cell ${spec.id} dead after ${attempts} restart attempts`);
       this.deadCells.add(spec.id);
-      const old = this.cells.get(spec.id);
-      if (old) {
-        for (const [tn, ck] of this.toolToCell) if (ck === spec.id) { this.toolToCell.delete(tn); this.toolToReal.delete(tn); }
-        this.cells.delete(spec.id);
-      }
+      this.cells.delete(spec.id);
       return;
     }
     this.restartAttempts.set(spec.id, attempts + 1);
@@ -485,11 +516,7 @@ export class HelaRuntime {
     const timer = setTimeout(() => {
       this.restartTimers.delete(spec.id);
       if (this.stopping) return;
-      const old = this.cells.get(spec.id);
-      if (old) {
-        for (const [tn, ck] of this.toolToCell) if (ck === spec.id) { this.toolToCell.delete(tn); this.toolToReal.delete(tn); }
-        this.cells.delete(spec.id);
-      }
+      this.cells.delete(spec.id);
       void this.bootOne(spec);
     }, delay);
     this.restartTimers.set(spec.id, timer);
@@ -667,7 +694,7 @@ export class HelaRuntime {
     const started = performance.now();
     let ok = false;
     let failure: unknown;
-    try { const result = await invoke(); ok = true; return result; }
+    try { const result = await invoke(); ok = true; this.restartAttempts.delete(cell); return result; }
     catch (error) { ok = false; failure = error; this.metric(cell).failures++; throw error; }
     finally {
       const durationMs = Math.round(performance.now() - started);
@@ -787,7 +814,7 @@ export class HelaRuntime {
       }
 
       try {
-        const res = await this.invokeTool(cellKey, toolName, () => callTool(cell, toolName, stepArgs, this.options.toolTimeoutMs ?? 60000));
+        const res = await this.invokeTool(cellKey, toolName, () => callTool(cell, toolName, stepArgs, this.callTimeout(cell, toolName, stepArgs, this.options.toolTimeoutMs ?? 60000)));
         const outcome = this.pipeStepOutcome(res);
         results.push({
           step: i,
@@ -1163,7 +1190,6 @@ export class HelaRuntime {
     const cell = this.cells.get(id);
     const wasRunning = Boolean(cell);
     if (cell) {
-      for (const [tn, ck] of this.toolToCell) if (ck === id) { this.toolToCell.delete(tn); this.toolToReal.delete(tn); }
       this.cells.delete(id);
       await shutdownCell(cell);
     }
@@ -1306,9 +1332,10 @@ export class HelaRuntime {
       ? 'agent_run'
       : (this.toolToReal.get(name) ?? name);
     if (!cell.tools.has(targetName)) throw new McpError(ErrorCode.MethodNotFound, this.unknownToolMessage(name));
-    const timeout = name === 'hela.agent.run' && !this.nativeAgentReady
+    const baseTimeout = name === 'hela.agent.run' && !this.nativeAgentReady
       ? this.options.agentTimeoutMs ?? 120000
       : this.options.toolTimeoutMs ?? 60000;
+    const timeout = this.callTimeout(cell, targetName, args, baseTimeout);
     try {
       return await this.invokeTool(cellKey, targetName, () => callTool(cell!, targetName, args, timeout)) as CallToolResult;
     } catch (e: unknown) {

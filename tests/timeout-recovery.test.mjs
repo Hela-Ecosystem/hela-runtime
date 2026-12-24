@@ -200,64 +200,194 @@ test('runtime exposes profile context as a prompt and resource without starting 
   assert.deepEqual(events(box), []);
 });
 
-test('loader timeout rejects all pending RPCs; SIGTERM escalates to SIGKILL and reaps actual PID', { timeout: 10000 }, async (t) => {
+test('loader tools/call timeout rejects only that RPC and cancels without killing the cell; shutdown still escalates to SIGKILL', { timeout: 10000 }, async (t) => {
   const box = sandbox();
   const handle = await bootCell(box.specs[0], { root: box.root, timeoutMs: 1000, shutdownGraceMs: 80 });
   t.after(() => shutdownCell(handle));
   const pid = handle.proc.pid;
-  const held = assert.rejects(callTool(handle, 'hold', {}, 5000), CellTimeoutError);
+  const held = callTool(handle, 'hold', {}, 5000).catch((error) => error);
   await assert.rejects(callTool(handle, 'hang', {}, 100), CellTimeoutError);
-  await held;
+  const quick = await callTool(handle, 'summarize', { text: 'still-alive' }, 1000);
+  assert.match(quick.content[0].text, /still-alive/);
+  assert.equal(handle.ready, true);
+  assert.equal(handle.stopReason, undefined);
+  assert.doesNotThrow(() => process.kill(pid, 0), 'cell stays alive after a tool-call timeout');
+  await until(() => events(box).some((e) => e.event === 'cancelled'), 'cancelled notification');
+  const stopping = shutdownCell(handle, 'timeout');
+  const heldError = await held;
+  assert.match(String(heldError?.message ?? heldError), /stopped \(timeout\)/);
   assert.equal(handle.ready, false);
   assert.equal(handle.stopReason, 'timeout');
   assert.equal(handle.proc.killed, true);
   await until(() => events(box).some((e) => e.event === 'SIGTERM'), 'SIGTERM receipt');
   await handle.exited;
+  await stopping;
   assert.equal(handle.proc.signalCode, 'SIGKILL');
   assertGone(pid);
   assert.equal(events(box).filter((e) => e.event === 'SIGTERM').length, 1);
-  await shutdownCell(handle);
-  t.diagnostic(`loader PID ${pid}: timeout -> SIGTERM -> SIGKILL -> ESRCH`);
+  t.diagnostic(`loader PID ${pid}: call timeout kept cell alive; explicit shutdown -> SIGTERM -> SIGKILL -> ESRCH`);
 });
 
 for (const route of ['plain', 'namespaced', 'pipe', 'agent-alias']) {
-  test(`${route}: timeout result, one restart, supervisor survives and tool succeeds with new PID`, { timeout: 10000 }, async (t) => {
+  test(`${route}: tools/call timeout returns an error, cancels, and keeps the cell alive with the same PID`, { timeout: 10000 }, async (t) => {
     const id = route === 'agent-alias' ? 'hela-mitosis' : 'hela-fixture';
     const { box, rt, client } = await runtime(t, 'normal', { namespaced: route === 'namespaced' }, [id]);
     assert.equal(rt.profile, 'dev-workspace');
     assert.equal(rt.namespaced, route === 'namespaced');
-    const old = await rt.ensureCell(id);
-    assert.ok(old?.ready);
+    const cell = await rt.ensureCell(id);
+    assert.ok(cell?.ready);
     const prefix = route === 'namespaced' ? 'hela_fixture_' : '';
     const before = await client.callTool({ name: `${prefix}echo` });
-    assert.equal(JSON.parse(before.content[0].text).pid, old.proc.pid);
+    assert.equal(JSON.parse(before.content[0].text).pid, cell.proc.pid);
     const response = await client.callTool(route === 'pipe'
       ? { name: 'hela.pipe', arguments: { steps: [{ cell: id, tool: 'hang' }] } }
       : route === 'agent-alias' ? { name: 'hela.agent.run', arguments: { hang: true } }
         : { name: `${prefix}hang` });
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, /timeout after 100ms/);
-    await old.exited;
-    assert.equal(old.proc.signalCode, 'SIGKILL');
-    assertGone(old.proc.pid);
-    assert.equal(events(box).filter((e) => e.pid === old.proc.pid && e.event === 'SIGTERM').length, 1);
-    assert.ok(events(box).some((e) => e.pid === old.proc.pid && e.event === (route === 'agent-alias' ? 'agent_run' : 'hang')));
-    const fresh = await until(() => {
-      const cell = rt.cells.get(id);
-      return cell?.ready && cell !== old ? cell : undefined;
-    }, 'replacement cell');
-    assert.notEqual(fresh.proc.pid, old.proc.pid);
-    assert.equal(rt.restartAttempts.get(id), 1);
-    assert.equal(rt.metricsSnapshot()[id].restarts, 1);
-    assert.ok(rt.metricsSnapshot()[id].failures >= 1);
+    assert.equal(cell.ready, true);
+    assert.equal(cell.stopReason, undefined);
+    assert.equal(cell.proc.exitCode, null);
+    assert.equal(cell.proc.signalCode, null);
+    assert.doesNotThrow(() => process.kill(cell.proc.pid, 0));
     const after = await client.callTool({ name: `${prefix}echo` });
-    assert.equal(JSON.parse(after.content[0].text).pid, fresh.proc.pid);
-    assert.equal(events(box).filter((e) => e.event === 'spawn').length, 2);
-    assert.equal(rt.metricsSnapshot()[id].toolCalls, 3);
-    t.diagnostic(`${route} PID ${old.proc.pid} -> ${fresh.proc.pid}; timeout result, SIGTERM/SIGKILL, echo succeeded`);
+    assert.equal(JSON.parse(after.content[0].text).pid, cell.proc.pid, 'same cell process continues serving');
+    assert.equal(events(box).filter((e) => e.event === 'spawn').length, 1);
+    assert.equal(events(box).filter((e) => e.event === 'SIGTERM').length, 0);
+    assert.ok(events(box).some((e) => e.pid === cell.proc.pid && e.event === (route === 'agent-alias' ? 'agent_run' : 'hang')));
+    await until(() => events(box).some((e) => e.event === 'cancelled'), 'cancellation notification');
+    assert.equal(rt.restartAttempts.size, 0);
+    assert.equal(rt.metricsSnapshot()[id].restarts, 0);
+    assert.ok(rt.metricsSnapshot()[id].failures >= 1);
     await rt.shutdown();
-    assertGone(fresh.proc.pid);
-    assert.equal(fresh.stopReason, 'shutdown');
+    assertGone(cell.proc.pid);
+    assert.equal(cell.stopReason, 'shutdown');
+  });
+}
+
+test('call timeout honours a declared numeric timeout on direct and pipe calls; absent timeout keeps the base', { timeout: 10000 }, async (t) => {
+  const { box, rt, client } = await runtime(t, 'normal', { toolTimeoutMs: 100, restartDelayMs: 20 });
+  const cell = await rt.ensureCell('hela-fixture');
+  assert.ok(cell?.ready);
+  const direct = await client.callTool({ name: 'summarize', arguments: { text: 'honoured', timeout: 400, delayMs: 250 } });
+  assert.equal(direct.isError ?? false, false);
+  assert.match(direct.content[0].text, /honoured/);
+  const pipe = await client.callTool({
+    name: 'hela.pipe',
+    arguments: { steps: [{ cell: 'hela-fixture', tool: 'summarize', args: { text: 'pipe-honoured', timeout: 400, delayMs: 250 } }] },
+  });
+  assert.equal(pipe.isError ?? false, false);
+  const body = JSON.parse(pipe.content[0].text);
+  assert.equal(body.ok, true);
+  assert.match(body.results[0].result.content[0].text, /pipe-honoured/);
+  const unbounded = await client.callTool({ name: 'summarize', arguments: { text: 'unbounded', delayMs: 400 } });
+  assert.equal(unbounded.isError, true);
+  assert.match(unbounded.content[0].text, /timeout after 100ms/);
+  const echo = await client.callTool({ name: 'echo' });
+  assert.equal(echo.isError ?? false, false);
+  assert.ok(cell?.ready, 'cell survives the timed-out call');
+  assert.equal(events(box).filter((e) => e.event === 'spawn').length, 1);
+  assert.equal(rt.metricsSnapshot()['hela-fixture'].restarts, 0);
+});
+
+test('callTimeout: declared timeout/timeoutMs honoured and capped; absent, zero, invalid or undeclared keep the base', { timeout: 10000 }, async (t) => {
+  const { rt } = await runtime(t, 'normal');
+  const cell = (properties) => ({ tools: new Map([['x', { inputSchema: { type: 'object', ...(properties ? { properties } : {}) } }]]) });
+  const call = (properties, args, base = 100, ceiling) => rt.callTimeout(cell(properties), 'x', args, base, ceiling);
+  assert.equal(call({ timeout: { type: 'number' } }, { timeout: 120000 }), 125000);
+  assert.equal(call({ timeout: { type: 'number' } }, { timeout: 9e9 }), 615000);
+  assert.equal(call({ timeoutMs: { type: 'integer' } }, { timeoutMs: 120000 }, 100, 300000), 125000);
+  assert.equal(call({ timeout: { type: 'number' } }, { timeout: 400000 }, 100, 300000), 300000);
+  for (const value of ['120000', NaN, -1, 0, undefined, null]) assert.equal(call({ timeout: { type: 'number' } }, { timeout: value }), 100);
+  assert.equal(call(undefined, { timeout: 120000 }), 100);
+  assert.equal(call({ timeout: { type: 'string' } }, { timeout: 120000 }), 100);
+});
+
+test('a cell that ignores ping after a tools/call timeout is recycled by the probe', { timeout: 10000 }, async (t) => {
+  const box = sandbox('ping-hang');
+  const handle = await bootCell(box.specs[0], { root: box.root, timeoutMs: 1000, shutdownGraceMs: 80 });
+  t.after(() => shutdownCell(handle));
+  const pid = handle.proc.pid;
+  await assert.rejects(callTool(handle, 'hang', {}, 100), CellTimeoutError);
+  await until(() => events(box).some((e) => e.event === 'SIGTERM'), 'probe timeout shutdown');
+  await handle.exited;
+  assert.equal(handle.stopReason, 'timeout');
+  assert.equal(handle.ready, false);
+  assert.equal(handle.proc.signalCode, 'SIGKILL');
+  assertGone(pid);
+});
+
+test('restart window reports not ready instead of Unknown tool, and a successful call resets the restart budget', { timeout: 10000 }, async (t) => {
+  const { box, rt, client } = await runtime(t, 'normal', { restartDelayMs: 200 });
+  const first = await rt.ensureCell('hela-fixture');
+  assert.ok(first?.ready);
+  const crashed = await client.callTool({ name: 'crash' });
+  assert.equal(crashed.isError, true);
+  const during = await client.callTool({ name: 'echo' });
+  assert.equal(during.isError, true);
+  assert.match(during.content[0].text, /Cell not ready/);
+  const fresh = await until(() => {
+    const cell = rt.cells.get('hela-fixture');
+    return cell?.ready && cell !== first ? cell : undefined;
+  }, 'restart after crash');
+  assert.equal(rt.restartAttempts.get('hela-fixture'), 1);
+  const ok = await client.callTool({ name: 'echo' });
+  assert.equal(JSON.parse(ok.content[0].text).pid, fresh.proc.pid);
+  assert.equal(rt.restartAttempts.has('hela-fixture'), false, 'successful call clears the restart budget');
+  assert.equal(events(box).filter((e) => e.event === 'spawn').length, 2);
+});
+
+test('lifetime restarts separated by successful calls never mark a healthy cell dead', { timeout: 15000 }, async (t) => {
+  const { box, rt, client } = await runtime(t, 'normal', { toolTimeoutMs: 1000, restartDelayMs: 20 });
+  const waitReplacement = async (previous) => {
+    await previous.exited;
+    return until(() => {
+      const cell = rt.cells.get('hela-fixture');
+      return cell?.ready && cell !== previous ? cell : undefined;
+    }, 'replacement cell');
+  };
+  let cell = await rt.ensureCell('hela-fixture');
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const previous = cell;
+    const response = await client.callTool({ name: 'crash' });
+    assert.equal(response.isError, true);
+    cell = await waitReplacement(previous);
+    assert.equal(rt.restartAttempts.get('hela-fixture'), attempt);
+    assert.equal(rt.deadCells.has('hela-fixture'), false);
+  }
+  const ok = await client.callTool({ name: 'echo' });
+  assert.equal(JSON.parse(ok.content[0].text).pid, cell.proc.pid);
+  assert.equal(rt.restartAttempts.has('hela-fixture'), false);
+  const fourth = cell;
+  await client.callTool({ name: 'crash' });
+  cell = await waitReplacement(fourth);
+  assert.equal(rt.deadCells.has('hela-fixture'), false);
+  assert.equal(rt.restartAttempts.get('hela-fixture'), 1);
+  assert.equal(events(box).filter((e) => e.event === 'spawn').length, 5);
+});
+
+for (const namespaced of [false, true]) {
+  test(`dead cell revives through restartCell and keeps its cached routes (namespaced=${namespaced})`, { timeout: 10000 }, async (t) => {
+    const { box, rt, client } = await runtime(t, 'normal', { namespaced, maxRestartAttempts: 0 }, ['hela-fixture']);
+    const prefix = namespaced ? 'hela_fixture_' : '';
+    await client.callTool({ name: `${prefix}crash` });
+    await until(() => rt.deadCells.has('hela-fixture'), 'dead cell');
+    await assert.rejects(client.callTool({ name: `${prefix}echo` }), /unavailable/);
+    const restarted = await rt.restartCell('hela-fixture');
+    assert.equal(restarted.ok, true);
+    assert.equal(restarted.wasRunning, false);
+    assert.equal(rt.deadCells.has('hela-fixture'), false);
+    const cached = rt.cachedManifest['hela-fixture'] ?? [];
+    assert.ok(cached.length > 0);
+    for (const tool of cached) {
+      const exposed = namespaced ? `hela_fixture_${tool.name}` : tool.name;
+      assert.equal(rt.toolToCell.get(exposed), 'hela-fixture');
+      assert.equal(rt.toolToReal.get(exposed), tool.name);
+    }
+    const after = await client.callTool({ name: `${prefix}echo` });
+    assert.equal(after.isError ?? false, false);
+    assert.ok(rt.cells.get('hela-fixture')?.ready);
+    assert.equal(events(box).filter((e) => e.event === 'spawn').length, 2);
   });
 }
 

@@ -53,6 +53,7 @@ export class CellDirectoryError extends Error {
 }
 
 const SAMPLE_LIMIT = 200;
+const PROBE_TIMEOUT_MS = 5000;
 
 interface CellState {
   request: (method: string, params?: unknown, timeoutMs?: number) => Promise<JsonRpcEnvelope>;
@@ -169,6 +170,7 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
   let ended = false;
   let buffer = '';
   let nextId = 1;
+  let probing = false;
   const pending = new Map<number, { resolve: (msg: JsonRpcEnvelope) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
 
   function settle(id: number): { reject: (error: Error) => void; resolve: (msg: JsonRpcEnvelope) => void } | undefined {
@@ -203,7 +205,17 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
         pending.delete(id);
         const error = new CellTimeoutError(t);
         reject(error);
-        void shutdownCell(handle, 'timeout', error);
+        if (method !== 'tools/call') {
+          void shutdownCell(handle, 'timeout', error);
+          return;
+        }
+        // A slow call is not proof of a wedged cell; an unanswered ping is, and recycles it above.
+        proc.stdin.write(JSON.stringify({
+          jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'timeout' },
+        }) + '\n', () => {});
+        if (probing) return;
+        probing = true;
+        request('ping', {}, Math.min(t, PROBE_TIMEOUT_MS)).catch(() => {}).finally(() => { probing = false; });
       }, t);
       pending.set(id, { resolve, reject, timer });
       proc.stdin.write(payload, (error) => {

@@ -712,7 +712,7 @@ const TRANSIENT_ERROR = /time[sd]?[\s-]?out|etimedout|econnreset|econnrefused|ep
 
 /** Only a non-mutating tool failing with a timeout-like error is worth one more attempt. */
 function isTransientReadFailure(tool: AgentTool, error: string): boolean {
-  return !isMutatingTool(tool.realName) && TRANSIENT_ERROR.test(error);
+  return !isMutatingTool(tool.realName) && !RUNS_ANYTHING.test(tool.realName) && TRANSIENT_ERROR.test(error);
 }
 
 /** How many task words a tool carries in its name, and in its description. */

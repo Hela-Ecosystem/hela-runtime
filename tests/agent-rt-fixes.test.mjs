@@ -74,6 +74,16 @@ for (const [flavour, shape] of FLAVOURS) {
   });
 }
 
+test('RT-04: a timed-out shell tool is not retried as a transient read', async () => {
+  const shellTools = [...catalog, tool('execute_command', 'Run a shell command.', { command: { type: 'string' } }, ['command'])];
+  let calls = 0;
+  const agent = agentWith(async () => { calls += 1; return envelope({ ok: false, error: 'Request timed out after 30000ms' }); }, ['execute_command'], shellTools);
+  agent.arguments = async () => ({ command: 'echo hi' });
+  const result = await agent.run({ task: 'Run `echo hi`', maxIterations: 5, maxToolCalls: 5 });
+  assert.equal(calls, 1);
+  assert.notEqual(result.status, 'ok');
+});
+
 test('RT-04: a transient read timeout gets one bounded retry, a permanent error none', async () => {
   const task = 'Read notes.txt';
   let calls = 0;
