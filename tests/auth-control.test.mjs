@@ -373,7 +373,7 @@ test('admin api: token auth, reads, token lifecycle, catalog, restart, invoke an
   // Invoke path.
   const invoked = await admin(env.adminOrigin, env.adminToken, '/admin/v1/invoke', {
     method: 'POST',
-    body: { tool: 'hela_membrane_echo', args: {} },
+    body: { tool: 'hela_membrane_echo', args: {}, confirm: true },
   });
   assert.equal(invoked.status, 200);
   assert.equal(invoked.data.ok, true);
@@ -442,7 +442,7 @@ test('admin api: SSE events stream delivers live runtime events', async (t) => {
     return buffer;
   };
   await nextChunk(': connected');
-  await admin(env.adminOrigin, env.adminToken, '/admin/v1/invoke', { method: 'POST', body: { tool: 'hela_membrane_echo', args: {} } });
+  await admin(env.adminOrigin, env.adminToken, '/admin/v1/invoke', { method: 'POST', body: { tool: 'hela_membrane_echo', args: {}, confirm: true } });
   await nextChunk('event: runtime');
   assert.match(buffer, /"cell":"hela-membrane"/);
   controller.abort();

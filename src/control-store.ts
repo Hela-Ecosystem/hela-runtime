@@ -24,6 +24,7 @@ export interface TokenRecord {
   profile: string;
   allowedCells: string[] | null;
   allowedRuntimeTools: string[] | null;
+  readOnly?: boolean;
   createdAt: string;
   expiresAt: string | null;
   lastUsedAt: string | null;
@@ -37,6 +38,7 @@ export interface PublicTokenRecord {
   profile: string;
   allowedCells: string[] | null;
   allowedRuntimeTools: string[] | null;
+  readOnly?: boolean;
   createdAt: string;
   expiresAt: string | null;
   lastUsedAt: string | null;
@@ -132,6 +134,7 @@ export class ControlStore {
     profile: string;
     allowedCells: string[] | null;
     allowedRuntimeTools: string[] | null;
+    readOnly?: boolean;
     expiresAt?: string | null;
   }): { token: string; record: PublicTokenRecord } {
     let keyId = '';
@@ -146,6 +149,7 @@ export class ControlStore {
       profile: input.profile,
       allowedCells: input.allowedCells,
       allowedRuntimeTools: input.allowedRuntimeTools,
+      readOnly: input.readOnly === true,
       createdAt: new Date().toISOString(),
       expiresAt: input.expiresAt ?? null,
       lastUsedAt: null,
@@ -179,6 +183,7 @@ export class ControlStore {
       scope: {
         allowedCells: record.allowedCells === null ? null : [...record.allowedCells],
         allowedRuntimeTools: record.allowedRuntimeTools === null ? null : [...record.allowedRuntimeTools],
+        ...(record.readOnly ? { readOnly: true } : {}),
       },
     };
   }

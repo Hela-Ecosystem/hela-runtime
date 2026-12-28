@@ -6,6 +6,7 @@ import type { HttpLimits } from './http-adapter.js';
 import { RUNTIME_TOOL_NAMES, runWithAuth, normalizeCellId } from './scope.js';
 import { passiveHealthFields } from './orchestrator-mode.js';
 import { VERSION } from './version.js';
+import { isReadOnlyTool } from './tool-safety.js';
 
 export interface AdminApiOptions {
   runtime: HelaRuntime;
@@ -80,33 +81,25 @@ function clampLimit(value: unknown, fallback: number, max: number): number {
   return Math.max(1, Math.min(max, Math.floor(parsed)));
 }
 
-function isDestructiveEntry(entry: CatalogEntry): boolean {
-  if (entry.annotations?.destructiveHint === true) return true;
-  if (entry.annotations?.readOnlyHint === true) return false;
-  if (entry.cell === 'hela-nucleus') return true;
-  if (entry.name === 'hela.update.apply' || entry.name === 'hela.agent.run' || entry.name === 'agent_run') return true;
-  const name = entry.realName || entry.name;
-  return /(^|_)(write|delete|remove|move|copy|create|edit|memory_edit|execute|execute_command|shell|shell_exec|append|truncate|archive|extract|kill|kill_session|session_close|agent_send|agent_spawn)(_|$)/i.test(name)
-    || /^(write|delete|remove|move|copy|create|edit|execute|shell)/i.test(name);
-}
-
-function requiresConfirmation(tool: string, args: Record<string, unknown>, entries: CatalogEntry[]): boolean {
+/** Anything not known to be read-only needs an explicit confirm. */
+function requiresConfirmation(runtime: HelaRuntime, tool: string, args: Record<string, unknown>, entries: CatalogEntry[]): boolean {
   if (tool === 'hela.pipe' || tool === 'pipe') {
     const steps = Array.isArray(args.steps) ? args.steps : [];
-    if (steps.length === 0) return false;
     return steps.some((rawStep) => {
       if (!rawStep || typeof rawStep !== 'object') return true;
       const step = rawStep as { cell?: unknown; tool?: unknown };
       if (typeof step.cell !== 'string' || typeof step.tool !== 'string') return true;
       const cell = normalizeCellId(step.cell);
       const found = entries.find((entry) => entry.cell === cell && (entry.realName === step.tool || entry.name === step.tool));
-      if (!found) return true;
-      return isDestructiveEntry(found);
+      return !found || !isReadOnlyTool(cell, found.realName, found.annotations);
     });
   }
-  const entry = entries.find((candidate) => candidate.name === tool || candidate.realName === tool);
-  if (!entry) return false;
-  return isDestructiveEntry(entry);
+  const entry = entries.find((candidate) => candidate.name === tool)
+    ?? entries.find((candidate) => candidate.realName === tool);
+  if (entry) return !isReadOnlyTool(entry.cell, entry.realName, entry.annotations);
+  // Aliases the catalog does not list (bare agent_run) still dispatch; unknown names fall through to 404.
+  const runtimeName = runtime.runtimeCanonicalName(tool);
+  return runtimeName ? !isReadOnlyTool('__runtime__', runtimeName) : false;
 }
 
 export class AdminApi {
@@ -246,7 +239,7 @@ export class AdminApi {
         count: page.length,
         nextCursor,
         cells: [...cellCounts.entries()].map(([id, tools]) => ({ id, tools })),
-        tools: page,
+        tools: page.map((entry) => ({ ...entry, readOnly: isReadOnlyTool(entry.cell, entry.realName, entry.annotations) })),
       });
       return;
     }
@@ -288,13 +281,14 @@ export class AdminApi {
         if (unknown.length) throw new HttpError(400, `Unknown runtime tool(s): ${unknown.join(', ')}`);
         allowedRuntimeTools = normalized;
       }
+      if (body.readOnly !== undefined && typeof body.readOnly !== 'boolean') throw new HttpError(400, 'readOnly must be a boolean');
       let expiresAt: string | null = null;
       if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
         const parsed = typeof body.expiresAt === 'string' ? Date.parse(body.expiresAt) : NaN;
         if (!Number.isFinite(parsed) || parsed <= Date.now()) throw new HttpError(400, 'expiresAt must be a future ISO date');
         expiresAt = new Date(parsed).toISOString();
       }
-      const created = store.createToken({ label, profile: runtimeProfile, allowedCells, allowedRuntimeTools, expiresAt });
+      const created = store.createToken({ label, profile: runtimeProfile, allowedCells, allowedRuntimeTools, readOnly: body.readOnly === true, expiresAt });
       store.recordAudit({ ts: now(), kind: 'token', ok: true, action: 'create', tokenId: created.record.id });
       sendJson(res, 201, { ok: true, token: created.token, record: created.record });
       return;
@@ -357,6 +351,16 @@ export class AdminApi {
       return;
     }
 
+    if (method === 'POST' && /^\/admin\/v1\/cells\/[^/]+\/start$/.test(pathname)) {
+      const id = normalizeCellId(decodeURIComponent(pathname.slice('/admin/v1/cells/'.length, -'/start'.length)));
+      if (!runtime.specs.has(id)) throw new HttpError(404, `Unknown cell: ${id}`);
+      const cell = await runtime.ensureCell(id);
+      store.recordAudit({ ts: now(), kind: 'admin', ok: Boolean(cell), action: 'cell.start', cell: id });
+      if (!cell) throw new HttpError(400, `Cell did not start: ${id}`);
+      sendJson(res, 200, { ok: true, cell: id });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/admin/v1/invoke') {
       const body = await readJsonBody(req, limits.maxBodyBytes);
       const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
@@ -364,7 +368,7 @@ export class AdminApi {
       const args = body.args === undefined ? {} : body.args;
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new HttpError(400, 'args must be an object');
       const entries = runtime.catalogSnapshot() as CatalogEntry[];
-      if (requiresConfirmation(tool, args as Record<string, unknown>, entries) && body.confirm !== true) {
+      if (requiresConfirmation(runtime, tool, args as Record<string, unknown>, entries) && body.confirm !== true) {
         sendJson(res, 409, { ok: false, requiresConfirmation: true, tool, error: 'Confirmation required' });
         return;
       }
@@ -393,7 +397,8 @@ export class AdminApi {
         return;
       }
       const result = await this.runRuntimeTool('hela.update.apply', { confirm: true });
-      store.recordAudit({ ts: now(), kind: 'admin', ok: true, action: 'update.apply' });
+      const applied = !(result && typeof result === 'object' && (result as { ok?: unknown }).ok === false);
+      store.recordAudit({ ts: now(), kind: 'admin', ok: applied, action: 'update.apply' });
       sendJson(res, 200, { ok: true, result });
       return;
     }

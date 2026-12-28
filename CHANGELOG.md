@@ -1,3 +1,15 @@
+## [Unreleased]
+
+### Security
+- A scoped token could reach any cell through `hela-mitosis` (`workflow_orchestrator`, `agent_run`), whose callback endpoint is unscoped. Restricted tokens now get only that cell's read-only tools.
+- The console's confirmation gate now asks for every tool not known to be read-only; it previously let `session_spawn` and most unannotated tools run unconfirmed.
+
+### Added
+- `readOnly` token scope; `POST /admin/v1/cells/:id/start`; `readOnly` flag on admin catalog entries.
+
+### Changed
+- Unauthenticated HTTP calls are audited as `anonymous` (callbacks from cells as `cell`) with the client address, instead of `stdio`.
+
 ## [1.6.3] - 2026-12-24
 
 ### Fixed
