@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.7.0] - 2026-12-28
 
 ### Security
 - A scoped token could reach any cell through `hela-mitosis` (`workflow_orchestrator`, `agent_run`), whose callback endpoint is unscoped. Restricted tokens now get only that cell's read-only tools.
