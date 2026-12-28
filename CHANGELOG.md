@@ -4,6 +4,9 @@
 - A scoped token could reach any cell through `hela-mitosis` (`workflow_orchestrator`, `agent_run`), whose callback endpoint is unscoped. Restricted tokens now get only that cell's read-only tools.
 - The console's confirmation gate now asks for every tool not known to be read-only; it previously let `session_spawn` and most unannotated tools run unconfirmed.
 
+### Fixed
+- `/admin/v1/logs` and `/admin/v1/audit` returned a single entry when no `limit` was given.
+
 ### Added
 - `readOnly` token scope; `POST /admin/v1/cells/:id/start`; `readOnly` flag on admin catalog entries.
 

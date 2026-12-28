@@ -76,6 +76,7 @@ async function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promis
 }
 
 function clampLimit(value: unknown, fallback: number, max: number): number {
+  if (value === null || value === undefined || value === '') return fallback;
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(1, Math.min(max, Math.floor(parsed)));

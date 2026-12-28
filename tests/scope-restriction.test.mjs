@@ -85,3 +85,15 @@ test('the admin API confirms everything that is not read-only', async (t) => {
   assert.notEqual(await invoke('list_skills'), 409);
   assert.equal(await invoke('no_such_tool'), 404);
 });
+
+test('audit and logs without a limit return more than one entry', async (t) => {
+  const { rt, root } = await boot(t);
+  const stateDir = path.join(root, 'state');
+  const store = new ControlStore(stateDir);
+  for (const action of ['a', 'b', 'c']) store.recordAudit({ ts: new Date().toISOString(), kind: 'admin', ok: true, action });
+  const api = new AdminApi({ runtime: rt, store, port: 0, adminToken: 'x', transport: 'http', httpHost: '127.0.0.1', httpPort: 1, authEnabled: true, limits: { maxBodyBytes: 4096, ratePerMinute: 9, maxConcurrent: 2 }, stateDir });
+  await api.start();
+  t.after(() => api.close());
+  const response = await fetch(`http://127.0.0.1:${api.boundPort}/admin/v1/audit`, { headers: { 'x-admin-token': 'x' } });
+  assert.equal((await response.json()).events.length, 3);
+});
