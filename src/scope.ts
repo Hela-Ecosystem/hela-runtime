@@ -4,12 +4,27 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export interface TokenScope {
   allowedCells: string[] | null;
   allowedRuntimeTools: string[] | null;
+  /** Only tools that observe; see tool-safety.ts. */
+  readOnly?: boolean;
 }
+
+/** Anything short of a full-access token. */
+export function isRestrictedScope(scope: TokenScope): boolean {
+  return Boolean(scope.readOnly) || scope.allowedCells !== null || scope.allowedRuntimeTools !== null;
+}
+
+/**
+ * Cells that receive the runtime's callback URL reach every cell through it, outside the caller's
+ * scope, so a restricted token gets only their read-only tools.
+ */
+export const CALLBACK_CELL = 'hela-mitosis';
 
 /** Who is calling: an HTTP bearer token, the stdio client, or the local admin API. */
 export interface AuthContext {
   tokenId: string;
   scope: TokenScope | null;
+  /** Client address, for the audit trail. */
+  ip?: string;
 }
 
 export const DEFAULT_AUTH: AuthContext = Object.freeze({ tokenId: 'stdio', scope: null });

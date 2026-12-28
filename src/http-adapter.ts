@@ -4,7 +4,7 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { passiveHealthFields } from './orchestrator-mode.js';
 import { VERSION } from './version.js';
 import type { ControlStore, AuditEvent } from './control-store.js';
-import type { TokenScope } from './scope.js';
+import type { AuthContext, TokenScope } from './scope.js';
 
 export interface HttpAuthConfig {
   store: ControlStore;
@@ -44,7 +44,7 @@ export interface HttpAdapterOptions {
   port?: number;
   host?: string;
   /** Per-request server factory; receives the verified token context when auth is enabled. */
-  serverFactory?: (auth?: { tokenId: string; scope: TokenScope } | null) => Server;
+  serverFactory?: (auth?: AuthContext | null) => Server;
   /** Serve MCP only at this exact path (a capability URL); `/` and `/mcp` are then refused. */
   secretPath?: string;
   /** When set, non-loopback/public `/mcp` requires `Authorization: Bearer hlk_…`. */
@@ -61,6 +61,13 @@ function bearerToken(req: http.IncomingMessage): string | null {
   if (typeof header !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
   return match ? match[1] : null;
+}
+
+/** Last forwarded hop (the one the nearest proxy appended), else the socket peer. Audit only, never authorization. */
+function clientAddress(req: http.IncomingMessage): string | undefined {
+  const forwarded = req.headers['x-forwarded-for'];
+  const hop = typeof forwarded === 'string' ? forwarded.split(',').pop()?.trim().slice(0, 64) : '';
+  return hop || req.socket.remoteAddress || undefined;
 }
 
 async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -80,14 +87,14 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Bu
 }
 
 export class HttpAdapter {
-  private serverFactory: (auth?: { tokenId: string; scope: TokenScope } | null) => Server;
+  private serverFactory: (auth?: AuthContext | null) => Server;
   private options: HttpAdapterOptions;
   private limits: HttpLimits;
   private httpServer?: http.Server;
   private rateWindows = new Map<string, { windowStart: number; count: number }>();
   private inflight = new Map<string, number>();
 
-  constructor(serverFactory: (auth?: { tokenId: string; scope: TokenScope } | null) => Server, options: HttpAdapterOptions = {}) {
+  constructor(serverFactory: (auth?: AuthContext | null) => Server, options: HttpAdapterOptions = {}) {
     this.serverFactory = serverFactory;
     this.options = {
       port: options.port ?? 8080,
@@ -153,6 +160,7 @@ export class HttpAdapter {
 
       if (req.method === 'POST' && this.mcpPath(url.pathname)) {
         let authContext: { tokenId: string; scope: TokenScope } | null = null;
+        const ip = clientAddress(req);
         if (this.options.auth) {
           const token = bearerToken(req);
           const verified = token ? this.options.auth.store.verifyToken(token) : null;
@@ -162,7 +170,7 @@ export class HttpAdapter {
               kind: 'auth',
               ok: false,
               error: 'unauthorized',
-              ip: req.socket.remoteAddress ?? undefined,
+              ip,
             });
             res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });
             res.end(UNAUTHORIZED_BODY);
@@ -207,7 +215,7 @@ export class HttpAdapter {
             throw error;
           }
           const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-          const server = this.serverFactory(authContext);
+          const server = this.serverFactory({ ...(authContext ?? { tokenId: 'anonymous', scope: null }), ip });
           await server.connect(transport);
           await transport.handleRequest(req, res, parsedBody);
         } catch (error) {

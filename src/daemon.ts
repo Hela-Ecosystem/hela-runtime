@@ -25,6 +25,7 @@ import { bootCell, callTool, shutdownCell } from './cell-loader.js';
 import { ManifestStore } from './manifest.js';
 import { NativeNeedleAgent, PermissionVeto, scoreTools, type AgentContext, type AgentTool, type CallPermit } from './agent.js';
 import { VERSION } from './version.js';
+import { isReadOnlyTool } from './tool-safety.js';
 import { classifyToolResult, degradationReasons } from './outcome.js';
 import type { AuditEvent } from './control-store.js';
 import {
@@ -35,6 +36,8 @@ import {
   runWithAuth,
   scopeAllowsCell,
   scopeAllowsRuntimeTool,
+  isRestrictedScope,
+  CALLBACK_CELL,
   type AuthContext,
   type TokenScope,
 } from './scope.js';
@@ -223,18 +226,13 @@ export class HelaRuntime {
     }
     const scope = currentAuth()?.scope;
     if (!scope) return catalog;
-    return catalog.filter((tool) => tool.cell === RUNTIME_UPDATE_CELL
-      ? scopeAllowsRuntimeTool(scope, normalizeRuntimeToolName(tool.realName) ?? tool.realName)
-      : scopeAllowsCell(scope, tool.cell));
+    return catalog.filter((tool) => this.scopeAllows(scope, tool.cell, tool.realName, tool.annotations));
   }
 
   async executeAgentTool(tool: AgentTool, args: Record<string, unknown>, permits: CallPermit): Promise<unknown> {
     const auth = currentAuth();
     if (auth?.scope) {
-      const allowed = tool.cell === RUNTIME_UPDATE_CELL
-        ? scopeAllowsRuntimeTool(auth.scope, normalizeRuntimeToolName(tool.realName) ?? tool.realName)
-        : scopeAllowsCell(auth.scope, tool.cell);
-      if (!allowed) {
+      if (!this.scopeAllows(auth.scope, tool.cell, tool.realName, tool.annotations)) {
         this.options.audit?.({
           ts: new Date().toISOString(),
           kind: 'denied',
@@ -426,7 +424,7 @@ export class HelaRuntime {
     if (process.env.HELA_RUNTIME_URL) return Promise.resolve(undefined);
     if (!this.internalEndpoint) {
       const secretPath = `/mcp/${randomBytes(16).toString('hex')}`;
-      const adapter = new HttpAdapter(() => { const s = this.createServer(); this.attachHandlers(s); return s; }, { port: 0, host: '127.0.0.1', secretPath });
+      const adapter = new HttpAdapter(() => { const s = this.createServer(); this.attachHandlers(s, { tokenId: 'cell', scope: null }); return s; }, { port: 0, host: '127.0.0.1', secretPath });
       this.internalEndpoint = { adapter, url: adapter.start().then(() => `http://127.0.0.1:${adapter.boundPort}${secretPath}`) };
     }
     return this.internalEndpoint.url.then((url) => ({ HELA_RUNTIME_URL: url }), (error) => {
@@ -677,8 +675,7 @@ export class HelaRuntime {
     if (auth?.scope) {
       const runtimeTool = cell === RUNTIME_UPDATE_CELL;
       const canonical = normalizeRuntimeToolName(tool) ?? tool;
-      const allowed = runtimeTool ? scopeAllowsRuntimeTool(auth.scope, canonical) : scopeAllowsCell(auth.scope, cell);
-      if (!allowed) {
+      if (!this.scopeAllows(auth.scope, cell, tool)) {
         this.options.audit?.({
           ts: new Date().toISOString(),
           kind: 'denied',
@@ -707,6 +704,7 @@ export class HelaRuntime {
           ts: new Date().toISOString(),
           kind: 'tool',
           ...(auth?.tokenId ? { tokenId: auth.tokenId } : {}),
+          ...(auth?.ip ? { ip: auth.ip } : {}),
           cell: cell === RUNTIME_UPDATE_CELL ? undefined : cell,
           tool: cell === RUNTIME_UPDATE_CELL ? (normalizeRuntimeToolName(tool) ?? tool) : tool,
           ok,
@@ -1100,10 +1098,23 @@ export class HelaRuntime {
   scopeAllowsExposedTool(scope: TokenScope | null | undefined, name: string): boolean {
     if (!scope) return true;
     const runtimeName = this.runtimeCanonicalName(name);
-    if (runtimeName) return scopeAllowsRuntimeTool(scope, runtimeName);
+    if (runtimeName) return this.scopeAllows(scope, RUNTIME_UPDATE_CELL, runtimeName);
     const cell = this.routedCell(name);
     if (!cell) return false;
-    return scopeAllowsCell(scope, cell);
+    return this.scopeAllows(scope, cell, this.toolToReal.get(name) ?? name);
+  }
+
+  private scopeAllows(scope: TokenScope, cell: string, realName: string, annotations?: AgentTool['annotations']): boolean {
+    if (cell === RUNTIME_UPDATE_CELL) {
+      const canonical = normalizeRuntimeToolName(realName) ?? realName;
+      return scopeAllowsRuntimeTool(scope, canonical) && (!scope.readOnly || isReadOnlyTool(cell, canonical));
+    }
+    if (!scopeAllowsCell(scope, cell)) return false;
+    if (!scope.readOnly && !(cell === CALLBACK_CELL && isRestrictedScope(scope))) return true;
+    const known = annotations
+      ?? this.cells.get(cell)?.tools.get(realName)?.annotations
+      ?? this.cachedManifest[cell]?.find((candidate) => candidate.name === realName)?.annotations;
+    return isReadOnlyTool(cell, realName, known);
   }
 
   cellForExposedTool(name: string): string {
@@ -1277,6 +1288,7 @@ export class HelaRuntime {
         ts: new Date().toISOString(),
         kind: 'denied',
         ...(auth?.tokenId ? { tokenId: auth.tokenId } : {}),
+          ...(auth?.ip ? { ip: auth.ip } : {}),
         cell: cell === RUNTIME_UPDATE_CELL ? undefined : cell,
         tool: name,
         ok: false,
