@@ -143,7 +143,11 @@ export class AdminApi {
 
   async close(): Promise<void> {
     if (!this.server) return;
-    await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      this.server!.close(() => resolve());
+      // An open event stream would otherwise hold shutdown until the service manager kills the process.
+      this.server!.closeAllConnections();
+    });
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

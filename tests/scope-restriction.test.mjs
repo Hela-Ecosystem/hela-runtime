@@ -97,3 +97,13 @@ test('audit and logs without a limit return more than one entry', async (t) => {
   const response = await fetch(`http://127.0.0.1:${api.boundPort}/admin/v1/audit`, { headers: { 'x-admin-token': 'x' } });
   assert.equal((await response.json()).events.length, 3);
 });
+
+test('closing the admin API does not wait for open event streams', { timeout: 5000 }, async (t) => {
+  const { rt, root } = await boot(t);
+  const stateDir = path.join(root, 'state');
+  const api = new AdminApi({ runtime: rt, store: new ControlStore(stateDir), port: 0, adminToken: 'x', transport: 'http', httpHost: '127.0.0.1', httpPort: 1, authEnabled: true, limits: { maxBodyBytes: 4096, ratePerMinute: 9, maxConcurrent: 2 }, stateDir });
+  await api.start();
+  const stream = await fetch(`http://127.0.0.1:${api.boundPort}/admin/v1/events`, { headers: { 'x-admin-token': 'x' } });
+  await api.close();
+  await assert.rejects(stream.text());
+});

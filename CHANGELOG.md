@@ -7,6 +7,8 @@
 ### Fixed
 - `/admin/v1/logs` and `/admin/v1/audit` returned a single entry when no `limit` was given.
 
+- The runtime did not exit while a console log stream was open, so service restarts hung.
+
 ### Added
 - `readOnly` token scope; `POST /admin/v1/cells/:id/start`; `readOnly` flag on admin catalog entries.
 
