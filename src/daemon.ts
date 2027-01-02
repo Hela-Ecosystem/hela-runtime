@@ -19,6 +19,7 @@ import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { isCellToolAllowed, isRuntimeToolHidden, orchestratorMode, passiveHealthFields, passiveRefusal } from './orchestrator-mode.js';
 import { HttpAdapter } from './http-adapter.js';
+import { CallScope, currentCall, runInCall } from './call-scope.js';
 import { spawn } from 'node:child_process';
 import { publicAnnotations, type CellSpec, type CellHandle, type ToolDescriptor } from './types.js';
 import { bootCell, callTool, shutdownCell } from './cell-loader.js';
@@ -58,6 +59,8 @@ export interface RuntimeOptions {
   toolTimeoutMs?: number;
   agentTimeoutMs?: number;
   shutdownGraceMs?: number;
+  /** See BootOptions.cancelDrainMs; defaults to HELA_CANCEL_DRAIN_MS. */
+  cancelDrainMs?: number;
   restartDelayMs?: number;
   maxRestartAttempts?: number;
   /** Port for the optional HTTP health server; 0 disables it (defaults to HELA_HTTP_PORT). */
@@ -164,6 +167,11 @@ function manifestPath(): string {
 
 const TIMEOUT_GRACE_MS = 5000;
 const MAX_TOOL_TIMEOUT_MS = 615000;
+
+function cancelDrainFromEnv(): number | undefined {
+  const value = Number(process.env.HELA_CANCEL_DRAIN_MS);
+  return Number.isInteger(value) && value > 0 && value <= 2 ** 31 - 1 ? value : undefined;
+}
 /** The native agent's own execution budget tops out here. */
 const AGENT_TOOL_TIMEOUT_MS = 300000;
 
@@ -266,7 +274,7 @@ export class HelaRuntime {
     // The catalog may come from a cached manifest; the cell that is about to run the call has the last word.
     check(realName, live.annotations);
     return this.invokeTool(tool.cell, realName, () => callTool(cell!, realName, args,
-      this.callTimeout(cell!, realName, args, this.options.toolTimeoutMs ?? 60000, AGENT_TOOL_TIMEOUT_MS)));
+      this.callTimeout(cell!, realName, args, this.options.toolTimeoutMs ?? 60000, AGENT_TOOL_TIMEOUT_MS), currentCall()));
   }
 
   /**
@@ -448,6 +456,7 @@ export class HelaRuntime {
         root: this.root,
         timeoutMs: this.options.bootTimeoutMs ?? 60000,
         shutdownGraceMs: this.options.shutdownGraceMs,
+        cancelDrainMs: this.options.cancelDrainMs ?? cancelDrainFromEnv(),
         signal: this.bootAbort.signal,
         env: await this.cellEnvironment(spec),
       });
@@ -676,6 +685,7 @@ export class HelaRuntime {
   }
 
   private async invokeTool<T>(cell: string, tool: string, invoke: () => Promise<T>): Promise<T> {
+    currentCall()?.signal.throwIfAborted();
     const auth = currentAuth();
     if (auth?.scope) {
       const runtimeTool = cell === RUNTIME_UPDATE_CELL;
@@ -721,6 +731,7 @@ export class HelaRuntime {
   }
 
   async ensureCell(cellKey: string): Promise<CellHandle | undefined> {
+    currentCall()?.signal.throwIfAborted();
     if (this.stopping || this.deadCells.has(cellKey) || !this.specs.has(cellKey)) return undefined;
     const existing = this.cells.get(cellKey);
     if (existing && existing.ready) return existing;
@@ -765,6 +776,7 @@ export class HelaRuntime {
     let firstError: string | undefined;
 
     for (let i = 0; i < steps.length; i++) {
+      currentCall()?.signal.throwIfAborted();
       const step = (steps[i] !== null && typeof steps[i] === 'object' ? steps[i] : {}) as any;
       const cellKey = step.cell;
       const toolName = step.tool;
@@ -817,7 +829,7 @@ export class HelaRuntime {
       }
 
       try {
-        const res = await this.invokeTool(cellKey, toolName, () => callTool(cell, toolName, stepArgs, this.callTimeout(cell, toolName, stepArgs, this.options.toolTimeoutMs ?? 60000)));
+        const res = await this.invokeTool(cellKey, toolName, () => callTool(cell, toolName, stepArgs, this.callTimeout(cell, toolName, stepArgs, this.options.toolTimeoutMs ?? 60000), currentCall()));
         const outcome = this.pipeStepOutcome(res);
         results.push({
           step: i,
@@ -1275,10 +1287,16 @@ export class HelaRuntime {
       return { tools: scope ? tools.filter((tool) => this.scopeAllowsExposedTool(scope, tool.name)) : tools };
     });
 
-    server.setRequestHandler(CallToolRequestSchema, async (req) => {
+    server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       const name = req.params.name;
       const args = req.params.arguments ?? {};
-      return runWithAuth(auth ?? DEFAULT_AUTH, () => this.callToolRuntime(name, args));
+      const call = currentCall() ?? new CallScope();
+      const unlink = call.follow(extra.signal);
+      try {
+        return await call.track(runInCall(call, () => runWithAuth(auth ?? DEFAULT_AUTH, () => this.callToolRuntime(name, args))));
+      } finally {
+        unlink();
+      }
     });
   }
 
@@ -1354,7 +1372,7 @@ export class HelaRuntime {
       : this.options.toolTimeoutMs ?? 60000;
     const timeout = this.callTimeout(cell, targetName, args, baseTimeout);
     try {
-      return await this.invokeTool(cellKey, targetName, () => callTool(cell!, targetName, args, timeout)) as CallToolResult;
+      return await this.invokeTool(cellKey, targetName, () => callTool(cell!, targetName, args, timeout, currentCall())) as CallToolResult;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };

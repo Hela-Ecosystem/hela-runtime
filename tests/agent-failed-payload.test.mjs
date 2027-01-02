@@ -1,11 +1,12 @@
 // hela-runtime#4 / hela-mcp-ecosystem#8: a tool that returns a failure payload is a failed step.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { NativeNeedleAgent, avoidMutatingTools, retrieveTools } from '../dist/agent.js';
 import { classifyToolResult } from '../dist/outcome.js';
+import { CallScope, runInCall } from '../dist/call-scope.js';
 
 const assetRoot = mkdtempSync(path.join(os.tmpdir(), 'hela-agent-failed-'));
 mkdirSync(path.join(assetRoot, 'chaining-mcp', 'assets', 'needle'), { recursive: true });
@@ -213,3 +214,27 @@ for (const [flavour, shape] of FLAVOURS) {
     assert.deepEqual(avoidMutatingTools(onlyWrites, 'Do not modify any files').map((t) => t.realName), ['write_file']);
   });
 }
+
+test('a cancelled call stops the agent loop and its engine process', { skip: process.platform === 'win32' }, async () => {
+  const call = new CallScope();
+  const calls = [];
+  const agent = agentWith(async (selected) => {
+    calls.push(selected.realName);
+    call.cancel('Client disconnected');
+    throw new Error('cell call cancelled');
+  }, ['watch_file', 'get_current_time']);
+  await assert.rejects(runInCall(call, () => agent.run({ task: TASK })), /Client disconnected/);
+  assert.equal(calls.length, 1);
+
+  const engine = path.join(mkdtempSync(path.join(os.tmpdir(), 'hela-engine-')), 'engine');
+  writeFileSync(engine, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 30\n', { mode: 0o700 });
+  agent.enginePath = engine;
+  const running = new CallScope();
+  const pending = runInCall(running, () => agent.invoke([], 'prompt'));
+  pending.catch(() => {});
+  while (!existsSync(`${engine}.pid`) || !readFileSync(`${engine}.pid`, 'utf8').trim()) await new Promise((resolve) => setTimeout(resolve, 10));
+  running.cancel('Client disconnected');
+  await assert.rejects(pending, /needle exec failed/);
+  await running.drained();
+  assert.throws(() => process.kill(Number(readFileSync(`${engine}.pid`, 'utf8')), 0), { code: 'ESRCH' });
+});

@@ -2,6 +2,7 @@ import http from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { passiveHealthFields } from './orchestrator-mode.js';
+import { CallScope, runInCall } from './call-scope.js';
 import { VERSION } from './version.js';
 import type { ControlStore, AuditEvent } from './control-store.js';
 import type { AuthContext, TokenScope } from './scope.js';
@@ -126,6 +127,12 @@ export class HttpAdapter {
     return { ok: true };
   }
 
+  private release(tokenId: string): void {
+    const next = (this.inflight.get(tokenId) ?? 1) - 1;
+    if (next <= 0) this.inflight.delete(tokenId);
+    else this.inflight.set(tokenId, next);
+  }
+
   private writeJsonRpcError(res: http.ServerResponse, status: number, code: number, message: string, headers: Record<string, string> = {}): void {
     res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
     res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code, message } }));
@@ -189,6 +196,8 @@ export class HttpAdapter {
           }
           this.inflight.set(verified.tokenId, concurrent);
         }
+        const call = new CallScope();
+        res.once('close', () => { if (!res.writableFinished) call.cancel('Client disconnected'); });
         try {
           const contentLength = Number(req.headers['content-length'] ?? 0);
           if (Number.isFinite(contentLength) && contentLength > this.limits.maxBodyBytes) {
@@ -214,10 +223,17 @@ export class HttpAdapter {
             }
             throw error;
           }
+          // One request is one unit of work for the limits below; MCP dropped batching in 2025-06-18.
+          if (Array.isArray(parsedBody)) {
+            this.writeJsonRpcError(res, 400, -32600, 'JSON-RPC batches are not supported');
+            return;
+          }
           const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
           const server = this.serverFactory({ ...(authContext ?? { tokenId: 'anonymous', scope: null }), ip });
-          await server.connect(transport);
-          await transport.handleRequest(req, res, parsedBody);
+          await runInCall(call, async () => {
+            await server.connect(transport);
+            await transport.handleRequest(req, res, parsedBody);
+          });
         } catch (error) {
           if (!res.headersSent) {
             console.error(`[hela-runtime] http request failed: ${error instanceof Error ? error.message : 'request error'}`);
@@ -225,10 +241,10 @@ export class HttpAdapter {
             if (!res.writableEnded) res.end();
           }
         } finally {
+          // The slot is for the work, not the connection: a client that leaves early keeps it until the work ends.
           if (authContext) {
-            const next = (this.inflight.get(authContext.tokenId) ?? 1) - 1;
-            if (next <= 0) this.inflight.delete(authContext.tokenId);
-            else this.inflight.set(authContext.tokenId, next);
+            const { tokenId } = authContext;
+            void call.drained().then(() => { this.release(tokenId); });
           }
         }
         return;

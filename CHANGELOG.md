@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### Security
+- A token's concurrency slot is held until the work it started has ended. A client that disconnected, or whose call timed out, freed its slot while the cell was still working, so `HELA_MAX_CONCURRENT` did not bound concurrent work. (`hela-runtime#18`)
+
+### Changed
+- A client disconnect cancels the call: the cell gets `notifications/cancelled`, `hela.pipe` and the native agent start no further step, and a running Needle process is stopped.
+- `HELA_CANCEL_DRAIN_MS` limits how long a cancelled call that the cell never answers keeps its slot (default: the call's own timeout).
+- JSON-RPC batches over HTTP are refused with `400`; one batch used to count as one request against every limit.
+
 ## [1.7.1] - 2027-01-02
 
 ### Fixed

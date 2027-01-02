@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { currentCall } from './call-scope.js';
 import { classifyToolResult } from './outcome.js';
 import { validAnnotations } from './types.js';
 
@@ -1551,8 +1552,10 @@ export class NativeNeedleAgent {
     }
     args.push('--tools', toolsFile, '--prompt', prompt, '--max', '256', '--forced');
     try {
+      const call = currentCall();
       const stdout = await new Promise<string>((resolve, reject) => {
-        execFile(this.enginePath, args, {
+        const engine = execFile(this.enginePath, args, {
+          signal: call?.signal,
           timeout: this.needleTimeoutMs,
           maxBuffer: 8 * 1024 * 1024,
           env: { ...process.env, NEEDLE_TELEMETRY: '0', DO_NOT_TRACK: '1' },
@@ -1560,6 +1563,10 @@ export class NativeNeedleAgent {
           if (error) reject(new Error(`needle exec failed: ${String(stderr || error.message).slice(0, 300)}`));
           else resolve(String(out));
         });
+        void call?.track(new Promise<void>((done) => {
+          engine.once('close', () => done());
+          engine.once('error', () => { if (engine.pid === undefined) done(); });
+        }));
       });
       const line = stdout.trim().split('\n').filter(Boolean).pop();
       if (!line) throw new Error('needle returned no output');
@@ -1680,6 +1687,7 @@ export class NativeNeedleAgent {
     };
 
     while (iterations < maxIterations && toolCalls < maxToolCalls && Date.now() - started < maxExecutionMs) {
+      currentCall()?.signal.throwIfAborted();
       iterations++;
       const step = planned.length ? pending(planned, history) : undefined;
       if (planned.length && !step) { decision = 'plan complete'; break; }
