@@ -83,6 +83,7 @@ HTTP transport is the centralized entry point for a VPS or home server with a do
 - A restricted token (any limit above) gets only the read-only tools of `hela-mitosis`, because that cell calls back into the runtime with full access.
 - Scopes are not a sandbox: a token that may write files or run commands (`hela-membrane`, `hela-nucleus`, `hela-ribosome`) can reach anything the runtime user can.
 - Per-token limits: 1 MiB body (`HELA_MAX_BODY_BYTES`), 120 requests/min (`HELA_RATE_PER_MINUTE`), 20 concurrent (`HELA_MAX_CONCURRENT`); over limit returns `413`/`429` with `Retry-After`.
+- A concurrency slot is held until the work ends, not until the client leaves. A disconnect or timeout sends `notifications/cancelled` to the cell; the slot is freed by the cell's answer, its exit, or after `HELA_CANCEL_DRAIN_MS` (default: the call's own timeout) if the cell never answers. JSON-RPC batches are refused with `400`.
 - `/healthz` on an auth-enabled listener returns `{ "status": "ok" }` only unless the request carries a valid bearer; the full payload (version, profile, counters, cells) needs auth.
 - `--admin-port` (default `8091`, `0` disables; `HELA_ADMIN_PORT`) serves the local admin API. It binds `127.0.0.1` by default (`--admin-host` only for private container networks). A random 256-bit admin token is written to `<state-dir>/admin.token` (0600), or set `HELA_ADMIN_TOKEN`.
 - The Mitosis internal callback endpoint stays loopback + random capability path and does not accept user tokens.

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import type { CallScope } from './call-scope.js';
 import type { CellSpec, CellHandle, ToolDescriptor } from './types.js';
 import { VERSION } from './version.js';
 
@@ -8,6 +9,11 @@ export interface BootOptions {
   root: string;
   timeoutMs?: number;
   shutdownGraceMs?: number;
+  /**
+   * How long a cancelled or timed-out call still counts as running when the cell never
+   * answers it. Defaults to the call's own timeout.
+   */
+  cancelDrainMs?: number;
   signal?: AbortSignal;
   /** Extra environment for this cell, layered over the runtime's own. */
   env?: Record<string, string | undefined>;
@@ -56,7 +62,7 @@ const SAMPLE_LIMIT = 200;
 const PROBE_TIMEOUT_MS = 5000;
 
 interface CellState {
-  request: (method: string, params?: unknown, timeoutMs?: number) => Promise<JsonRpcEnvelope>;
+  request: (method: string, params?: unknown, timeoutMs?: number, call?: CallScope) => Promise<JsonRpcEnvelope>;
   rejectPending: (error: Error) => void;
   graceMs: number;
   stopped?: Promise<void>;
@@ -171,53 +177,93 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
   let buffer = '';
   let nextId = 1;
   let probing = false;
-  const pending = new Map<number, { resolve: (msg: JsonRpcEnvelope) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  const pending = new Map<number, { resolve: (msg: JsonRpcEnvelope) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; unlink?: () => void }>();
+  // Calls the cell may still be working on. An entry outlives its pending request when the
+  // caller gave up first, and ends with the cell's late answer, its exit, or the drain limit.
+  const working = new Map<number, { done: () => void; drainMs: number; timer?: NodeJS.Timeout }>();
+
+  function finish(id: number): void {
+    const work = working.get(id);
+    if (!work) return;
+    working.delete(id);
+    clearTimeout(work.timer);
+    work.done();
+  }
+
+  function finishAll(): void {
+    for (const id of [...working.keys()]) finish(id);
+  }
 
   function settle(id: number): { reject: (error: Error) => void; resolve: (msg: JsonRpcEnvelope) => void } | undefined {
     const request = pending.get(id);
     if (!request) return undefined;
     pending.delete(id);
     clearTimeout(request.timer);
+    request.unlink?.();
     return request;
   }
 
   function rejectPending(error: Error): void {
-    for (const request of pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(error);
-    }
-    pending.clear();
+    for (const id of [...pending.keys()]) settle(id)?.reject(error);
   }
 
   /** A corrupted frame costs the caller its request now, not one full timeout later. */
   function failFrame(line: string, detail: string): void {
     handle.protocolErrors++;
     console.error(`[hela-runtime] cell ${spec.id} ${detail}: ${truncate(line)}`);
-    rejectPending(new CellProtocolError(`Cell ${spec.id} ${detail}`));
+    const error = new CellProtocolError(`Cell ${spec.id} ${detail}`);
+    // The frame names no request, so any of these calls may still be running.
+    for (const id of [...working.keys()]) giveUp(id, error, 'protocol error');
+    rejectPending(error);
   }
 
-  function request(method: string, params: unknown = {}, t = timeoutMs): Promise<JsonRpcEnvelope> {
+  /** Reject the caller now and ask the cell to stop; the call stays in `working` until it has. */
+  function giveUp(id: number, error: Error, reason: string): void {
+    const request = settle(id);
+    if (!request) return;
+    request.reject(error);
+    proc.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason },
+    }) + '\n', () => {});
+    const work = working.get(id);
+    if (!work) return;
+    const { drainMs } = work;
+    work.timer = setTimeout(() => {
+      console.error(`[hela-runtime] cell ${spec.id} never answered cancelled request ${id}; no longer counting it after ${drainMs}ms`);
+      finish(id);
+    }, drainMs);
+    work.timer.unref();
+  }
+
+  function request(method: string, params: unknown = {}, t = timeoutMs, call?: CallScope): Promise<JsonRpcEnvelope> {
     if (ended || handle.stopReason) return Promise.reject(new Error(`Cell ${spec.id} is unavailable`));
+    if (call?.signal.aborted) return Promise.reject(call.signal.reason);
+    const drainMs = opts.cancelDrainMs ?? t;
     return new Promise<JsonRpcEnvelope>((resolve, reject) => {
       const id = nextId++;
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
       const timer = setTimeout(() => {
-        pending.delete(id);
         const error = new CellTimeoutError(t);
-        reject(error);
         if (method !== 'tools/call') {
+          settle(id)?.reject(error);
           void shutdownCell(handle, 'timeout', error);
           return;
         }
         // A slow call is not proof of a wedged cell; an unanswered ping is, and recycles it above.
-        proc.stdin.write(JSON.stringify({
-          jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'timeout' },
-        }) + '\n', () => {});
+        giveUp(id, error, 'timeout');
         if (probing) return;
         probing = true;
         request('ping', {}, Math.min(t, PROBE_TIMEOUT_MS)).catch(() => {}).finally(() => { probing = false; });
       }, t);
-      pending.set(id, { resolve, reject, timer });
+      let unlink: (() => void) | undefined;
+      if (call) {
+        const { signal } = call;
+        const onAbort = () => giveUp(id, signal.reason, 'cancelled by the client');
+        signal.addEventListener('abort', onAbort, { once: true });
+        unlink = () => signal.removeEventListener('abort', onAbort);
+        void call.track(new Promise<void>((done) => { working.set(id, { done, drainMs }); }));
+      }
+      pending.set(id, { resolve, reject, timer, unlink });
       proc.stdin.write(payload, (error) => {
         if (error && !ended) void shutdownCell(handle, 'transport-error', error);
       });
@@ -230,6 +276,7 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
     ended = true;
     handle.ready = false;
     rejectPending(new Error(`Cell ${spec.id} exited`));
+    finishAll();
     opts.signal?.removeEventListener('abort', abort);
     resolveExit();
   };
@@ -263,6 +310,7 @@ export async function bootCell(spec: CellSpec, opts: BootOptions): Promise<CellH
       if (framed?.method !== undefined) continue;
       const id = framed?.id;
       if (typeof id !== 'number') continue;
+      finish(id);
       const request = settle(id);
       if (!request) continue;
       if (!isEnvelope(parsed)) {
@@ -315,10 +363,11 @@ export function callTool(
   name: string,
   args?: Record<string, unknown>,
   timeoutMs = 30000,
+  call?: CallScope,
 ): Promise<unknown> {
   const state = states.get(handle);
   if (!state || !handle.ready) return Promise.reject(new Error(`Cell ${handle.key} is unavailable`));
-  return state.request('tools/call', { name, arguments: args ?? {} }, timeoutMs)
+  return state.request('tools/call', { name, arguments: args ?? {} }, timeoutMs, call)
     .then((envelope) => expectToolResult(envelope, handle.key, name));
 }
 
