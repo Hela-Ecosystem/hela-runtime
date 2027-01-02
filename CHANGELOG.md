@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.8.0] - 2027-01-02
 
 ### Security
 - A token's concurrency slot is held until the work it started has ended. A client that disconnected, or whose call timed out, freed its slot while the cell was still working, so `HELA_MAX_CONCURRENT` did not bound concurrent work. (`hela-runtime#18`)
