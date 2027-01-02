@@ -36,8 +36,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (request.method === 'tools/list' && mode === 'paged-loop') {
     send(request.id, { tools: [{ name: 'echo', inputSchema: { type: 'object' } }], nextCursor: 'again' });
   } else if (request.method === 'tools/list') {
-    send(request.id, { tools: ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'].map((name) => ({
+    send(request.id, { tools: ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate', 'status_failed', 'verify_dataset_integrity', ...(mode === 'hints' ? ['malformed_hints'] : [])].map((name) => ({
       name,
+      ...(name === 'verify_dataset_integrity' ? { annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } } : {}),
+      ...(name === 'malformed_hints' ? { annotations: { readOnlyHint: 'yes', title: 7 } } : {}),
       inputSchema: name === 'summarize'
         ? { type: 'object', properties: { text: { type: 'string' }, timeout: { type: 'number' }, delayMs: { type: 'number' } } }
         : { type: 'object' },
@@ -50,6 +52,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (name === 'crash') process.exit(17);
     if (name === 'fail') {
       send(request.id, { content: [{ type: 'text', text: JSON.stringify({ success: false, error: 'boom' }) }] });
+      return;
+    }
+    if (name === 'status_failed') {
+      send(request.id, { content: [{ type: 'text', text: JSON.stringify({ status: 'failed', summary: 'payload collapsed' }) }] });
       return;
     }
     if (name === 'degrade') {

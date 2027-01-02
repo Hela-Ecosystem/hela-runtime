@@ -9,7 +9,8 @@ const READ_ONLY_TOOLS: Record<string, string> = {
     + 'validate_tool_chain analyze_tool_chain_performance workflow_status list_skills search_skills get_skill',
   'hela-genome': 'query_data read_graph read_graph_stream search_nodes open_node get_file_context get_timeline list_missions '
     + 'get_session_context inspect_untrusted_text search_priors',
-  'hela-membrane': 'read_file get_file_info list_directory find_files search_in_files compare_files get_directory_size',
+  'hela-membrane': 'read_file get_file_info list_directory find_files search_in_files compare_files get_directory_size '
+    + 'verify_dataset_integrity',
   'hela-nucleus': 'terminal_session_list',
   'hela-ribosome': 'session_read session_info session_list agent_list agent_info',
   'hela-enzyme': 'content_sentiment_analysis keyword_extraction citation_formatter content_deduplication archive_org_search '

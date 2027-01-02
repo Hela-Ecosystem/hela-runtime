@@ -1,3 +1,15 @@
+## [1.7.1] - 2027-01-02
+
+### Fixed
+- A payload whose top-level `status` is `"failed"` is now a failed call. It was classified as success, so `hela.pipe` ran the next step on it. Failure wins over a contradictory `ok: true`; `status: "degraded"` is unchanged, and nested data is never inspected.
+- `hela.pipe` declares `onError` inside `inputSchema.properties`. It sat beside `properties`, where schema-driven clients could not see it. Behaviour and default (`stop`) are unchanged.
+- A pipe step that throws reports `status: "failed"` like every other failed step.
+- `tools/list` forwards a cell's tool annotations, from the cached catalog and from live cells. Only well-typed hints are forwarded; unreadable effect hints are dropped.
+- Refreshed `flake.nix` `npmDepsHash` for the 1.7.1 lockfile.
+
+### Added
+- `verify_dataset_integrity` (membrane 3.1.0) counts as read-only for `readOnly` tokens, the console confirmation gate and the native agent.
+
 ## [1.7.0] - 2026-12-28
 
 ### Security

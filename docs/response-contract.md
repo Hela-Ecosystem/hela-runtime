@@ -45,6 +45,21 @@ Any of these on the JSON payload is picked up by the runtime:
 Prefer the object form: a reason is required by the contract, and "truncated"
 alone does not tell the caller what to do about it.
 
+## How a cell marks failure
+
+Any of these makes the call `failed`, and failure wins over a contradictory `ok: true`:
+
+- MCP `isError: true`
+- `success: false`
+- `ok: false`
+- `status: "failed"`
+
+Only the top level of the payload is read. A nested `data.status`, a dataset row
+with a `status` column, or a bare `error` string does not fail the call.
+
+A failed step stops `hela.pipe` only under `onError: "stop"` (the default). Gate a
+consumer with `stop`; `continue` runs the steps after a failure.
+
 ## The three rules
 
 1. **An assertion requires evidence.** Do not state a conformance level,

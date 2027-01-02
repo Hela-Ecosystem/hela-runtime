@@ -9,7 +9,8 @@ import { HelaRuntime } from '../dist/daemon.js';
 import { buildDigest } from '../dist/manifest.js';
 
 const fixture = new URL('./fixtures/mcp-cell.mjs', import.meta.url);
-const TOOLS = ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate'];
+const TOOLS = ['echo', 'hang', 'hold', 'crash', 'agent_run', 'fail', 'summarize', 'degrade', 'truncate', 'status_failed', 'verify_dataset_integrity'];
+const VERIFIER_HINTS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
 function sandbox(entry = 'normal.mjs') {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ecosystem-pipe-'));
@@ -23,7 +24,7 @@ function sandbox(entry = 'normal.mjs') {
   writeFileSync(path.join(root, 'config', 'profiles.json'), JSON.stringify({ profiles: [{ id: 'dev-workspace', name: 'Fixture', servers: [id] }] }));
   writeFileSync(path.join(root, 'config', 'tool-catalog.json'), JSON.stringify({ format: 1, cells: { [id]: {
     digest: buildDigest(root, spec),
-    variants: [{ features: {}, tools: TOOLS.map((name) => ({ name, inputSchema: { type: 'object' } })) }],
+    variants: [{ features: {}, tools: TOOLS.map((name) => ({ name, inputSchema: { type: 'object' }, ...(name === 'verify_dataset_integrity' ? { annotations: VERIFIER_HINTS } : {}) })) }],
   } } }));
   return { root, specs: [spec], manifestPath: path.join(root, 'manifest.json') };
 }
@@ -252,3 +253,49 @@ test('a cell that pages without end does not start, and its pipe step fails with
   assert.match(body.results[2].error, /Pipe step 2: cell missing is not in the selected profile/);
   assert.equal(body.failedStep, 0);
 });
+
+test('a status-only failed payload stops the pipe before its consumer', { timeout: 10000 }, async (t) => {
+  const { box, client } = await connect(t);
+  const response = await client.callTool({ name: 'hela.pipe', arguments: { onError: 'stop', steps: [
+    { cell: 'hela-fixture', tool: 'status_failed' },
+    { cell: 'hela-fixture', tool: 'summarize', args: { text: '{{prev}}' } },
+  ] } });
+  const body = payload(response);
+  assert.equal(response.isError, true);
+  assert.equal(body.status, 'failed');
+  assert.equal(body.failedStep, 0);
+  assert.equal(body.error, 'payload collapsed');
+  assert.equal(body.results[0].status, 'failed');
+  assert.ok(!events(box).some((event) => event.event === 'summarize'));
+});
+
+test('a step that throws carries status failed like every other failed step', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t);
+  const body = payload(await client.callTool({ name: 'hela.pipe', arguments: { steps: [{ cell: 'hela-fixture', tool: 'crash' }] } }));
+  assert.equal(body.results[0].ok, false);
+  assert.equal(body.results[0].status, 'failed');
+});
+
+test('hela.pipe declares onError inside inputSchema.properties', { timeout: 10000 }, async (t) => {
+  const { client } = await connect(t);
+  const { inputSchema } = (await client.listTools()).tools.find((tool) => tool.name === 'hela.pipe');
+  assert.deepEqual(inputSchema.properties.onError.enum, ['stop', 'continue']);
+  assert.equal(inputSchema.properties.onError.default, 'stop');
+  assert.equal(inputSchema.onError, undefined);
+  assert.deepEqual(inputSchema.required, ['steps']);
+});
+
+for (const namespaced of [false, true]) {
+  test(`tools/list keeps validated annotations, cold and live (namespaced=${namespaced})`, { timeout: 10000 }, async (t) => {
+    const { box, client } = await connect(t, { namespaced, entry: 'hints.mjs' });
+    const name = (tool) => (namespaced ? `hela_fixture_${tool}` : tool);
+    const hints = async (tool) => (await client.listTools()).tools.find((entry) => entry.name === name(tool)).annotations;
+    assert.ok(!events(box).some((event) => event.event === 'spawn'), 'the first listing must come from the cached catalog');
+    assert.deepEqual(await hints('verify_dataset_integrity'), VERIFIER_HINTS);
+    assert.equal(await hints('echo'), undefined);
+    await client.callTool({ name: name('echo'), arguments: {} });
+    assert.ok(events(box).some((event) => event.event === 'spawn'));
+    assert.deepEqual(await hints('verify_dataset_integrity'), VERIFIER_HINTS);
+    assert.equal(await hints('malformed_hints'), undefined, 'unreadable hints are dropped, not forwarded');
+  });
+}

@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import { isCellToolAllowed, isRuntimeToolHidden, orchestratorMode, passiveHealthFields, passiveRefusal } from './orchestrator-mode.js';
 import { HttpAdapter } from './http-adapter.js';
 import { spawn } from 'node:child_process';
-import type { CellSpec, CellHandle } from './types.js';
+import { publicAnnotations, type CellSpec, type CellHandle, type ToolDescriptor } from './types.js';
 import { bootCell, callTool, shutdownCell } from './cell-loader.js';
 import { ManifestStore } from './manifest.js';
 import { NativeNeedleAgent, PermissionVeto, scoreTools, type AgentContext, type AgentTool, type CallPermit } from './agent.js';
@@ -139,6 +139,11 @@ const runtimeUpdateTools: AgentTool[] = [
     annotations: { destructiveHint: true },
   },
 ];
+
+function listedTool(name: string, tool: Pick<ToolDescriptor, 'description' | 'inputSchema' | 'annotations'>): Tool {
+  const annotations = publicAnnotations(tool.annotations);
+  return { name, description: tool.description, inputSchema: tool.inputSchema, ...(annotations ? { annotations } : {}) };
+}
 
 function ecosystemRoot(): string {
   if (process.env.HELA_ECOSYSTEM_ROOT) return process.env.HELA_ECOSYSTEM_ROOT;
@@ -833,7 +838,7 @@ export class HelaRuntime {
         }
       } catch (e: unknown) {
         const message = e instanceof Error ? e.message : String(e);
-        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, error: message });
+        results.push({ step: i, cell: cellKey, tool: toolName, ok: false, status: 'failed', error: message });
         if (failedStep === null) { failedStep = i; firstError = message; }
         if (onError === 'stop') break;
         prev = null;
@@ -929,7 +934,7 @@ export class HelaRuntime {
         const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
         if (seen.has(exposed)) continue;
         seen.add(exposed);
-        tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
+        tools.push(listedTool(exposed, t));
       }
     }
 
@@ -945,7 +950,7 @@ export class HelaRuntime {
         const exposed = this.namespaced ? `hela_${cellShort}_${t.name}` : t.name;
         if (seen.has(exposed)) continue;
         seen.add(exposed);
-        tools.push({ name: exposed, description: t.description, inputSchema: t.inputSchema });
+        tools.push(listedTool(exposed, t));
       }
     }
 
@@ -1044,12 +1049,12 @@ export class HelaRuntime {
                 required: ['cell', 'tool'],
               },
             },
-          },
-          onError: {
-            type: 'string',
-            enum: ['stop', 'continue'],
-            description: 'What to do when a step fails. Default "stop"; "continue" runs the remaining steps with {{prev}} unset.',
-            default: 'stop',
+            onError: {
+              type: 'string',
+              enum: ['stop', 'continue'],
+              description: 'What to do when a step fails. Default "stop"; "continue" runs the remaining steps with {{prev}} unset.',
+              default: 'stop',
+            },
           },
           required: ['steps'],
         },

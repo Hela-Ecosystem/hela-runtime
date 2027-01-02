@@ -65,6 +65,23 @@ test('classifyToolResult: failure is read from the payload, not from whether the
   assert.doesNotThrow(() => classifyToolResult(null));
 });
 
+test('classifyToolResult: status "failed" is a failure in raw, text and structured payloads', () => {
+  const body = { status: 'failed', error: 'broken' };
+  for (const result of [body, envelope(body), { structuredContent: body }]) {
+    const outcome = classifyToolResult(result);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error, 'broken');
+    assert.deepEqual(outcome.degraded, []);
+  }
+  assert.equal(classifyToolResult(envelope({ ok: true, success: true, status: 'failed', truncated: true })).ok, false, 'failure wins over a contradictory ok');
+  assert.equal(classifyToolResult(envelope({ ok: true, status: 'ok' }, true)).ok, false, 'an outer isError still wins');
+  assert.equal(classifyToolResult(envelope({ status: 'failed', summary: 'collapsed' })).error, 'collapsed');
+  assert.deepEqual(classifyToolResult(envelope({ status: 'degraded' })), { ok: true, payload: { status: 'degraded' }, degraded: ['status=degraded'] });
+  for (const harmless of ['status: failed', { status: 'FAIL' }, { status: 'ok', data: { status: 'failed' } }, { rows: [{ status: 'failed' }] }, { error: 'a column named error' }]) {
+    assert.equal(classifyToolResult(envelope(harmless)).ok, true, JSON.stringify(harmless));
+  }
+});
+
 test('classifyToolResult: structured payloads and isError work without text content', () => {
   const structuredContent = { ok: false, error: 'boom' };
   const failed = classifyToolResult({ structuredContent, isError: true });

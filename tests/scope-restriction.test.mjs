@@ -13,8 +13,10 @@ import { isReadOnlyTool } from '../dist/tool-safety.js';
 
 const fixture = new URL('./fixtures/mcp-cell.mjs', import.meta.url);
 const TOOLS = {
-  'hela-membrane': ['read_file', 'write_file', 'echo'],
+  'hela-membrane': ['read_file', 'write_file', 'echo', 'verify_dataset_integrity'],
   'hela-mitosis': ['workflow_orchestrator', 'agent_run', 'list_skills'],
+  'hela-nucleus': ['execute_command'],
+  'hela-genome': ['memory_edit'],
 };
 
 async function boot(t) {
@@ -59,6 +61,23 @@ test('a read-only token cannot write, directly or through a pipe', async (t) => 
   assert.match(piped.content[0].text, /outside this token's scope/);
 });
 
+test('the dataset verifier is read-only: a scoped token can run it directly and in a pipe', async (t) => {
+  const { rt } = await boot(t);
+  assert.equal(isReadOnlyTool('hela-membrane', 'verify_dataset_integrity'), true, 'listed for builds without annotations');
+  assert.equal(isReadOnlyTool('hela-nucleus', 'verify_dataset_integrity'), false, 'only as a membrane tool');
+  assert.equal(isReadOnlyTool('hela-membrane', 'verify_dataset_integrity', { readOnlyHint: true, destructiveHint: true }), false);
+  const readOnly = scope({ allowedCells: ['hela-membrane', 'hela-nucleus', 'hela-genome'], allowedRuntimeTools: ['hela.pipe'], readOnly: true });
+  assert.equal(rt.scopeAllowsExposedTool(readOnly, 'verify_dataset_integrity'), true);
+  assert.equal(rt.scopeAllowsExposedTool(readOnly, 'execute_command'), false);
+  assert.equal(rt.scopeAllowsExposedTool(readOnly, 'memory_edit'), false);
+  const pipe = (...steps) => runWithAuth({ tokenId: 't', scope: readOnly }, () => rt.callToolRuntime('hela.pipe', { steps }));
+  const verify = { cell: 'hela-membrane', tool: 'verify_dataset_integrity', args: {} };
+  assert.notEqual((await pipe(verify)).isError, true);
+  const mixed = await pipe(verify, { cell: 'hela-nucleus', tool: 'echo', args: {} });
+  assert.equal(mixed.isError, true);
+  assert.match(mixed.content[0].text, /outside this token's scope/);
+});
+
 test('restricted tokens cannot drive the cell that calls back into the runtime', async (t) => {
   const { rt } = await boot(t);
   const limited = scope({ allowedCells: ['hela-mitosis'], allowedRuntimeTools: ['hela.pipe'] });
@@ -77,12 +96,16 @@ test('the admin API confirms everything that is not read-only', async (t) => {
   const api = new AdminApi({ runtime: rt, store: new ControlStore(stateDir), port: 0, adminToken: 'x', transport: 'http', httpHost: '127.0.0.1', httpPort: 1, authEnabled: true, limits: { maxBodyBytes: 4096, ratePerMinute: 9, maxConcurrent: 2 }, stateDir });
   await api.start();
   t.after(() => api.close());
-  const invoke = async (tool) => (await fetch(`http://127.0.0.1:${api.boundPort}/admin/v1/invoke`, {
-    method: 'POST', headers: { 'x-admin-token': 'x', 'content-type': 'application/json' }, body: JSON.stringify({ tool, args: {} }),
+  const invoke = async (tool, args = {}) => (await fetch(`http://127.0.0.1:${api.boundPort}/admin/v1/invoke`, {
+    method: 'POST', headers: { 'x-admin-token': 'x', 'content-type': 'application/json' }, body: JSON.stringify({ tool, args }),
   })).status;
   assert.equal(await invoke('write_file'), 409);
   assert.equal(await invoke('workflow_orchestrator'), 409);
   assert.notEqual(await invoke('list_skills'), 409);
+  const verify = { cell: 'hela-membrane', tool: 'verify_dataset_integrity', args: {} };
+  assert.equal(await invoke('verify_dataset_integrity'), 200);
+  assert.equal(await invoke('hela.pipe', { steps: [verify] }), 200);
+  assert.equal(await invoke('hela.pipe', { steps: [verify, { cell: 'hela-membrane', tool: 'write_file', args: {} }] }), 409);
   assert.equal(await invoke('no_such_tool'), 404);
 });
 

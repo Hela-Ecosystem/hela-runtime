@@ -565,6 +565,7 @@ const READ_ONLY_TOOLS = new Set([
   'hela.update.check',
   // files and terminals
   'read_file', 'list_directory', 'find_files', 'search_in_files', 'get_file_info', 'get_directory_size', 'compare_files', 'watch_file',
+  'verify_dataset_integrity',
   'terminal_ls', 'terminal_cat', 'terminal_grep', 'terminal_session_list', 'session_list', 'session_info',
   'opencode_status', 'opencode_stats', 'opencode_models', 'opencode_mcp_list', 'opencode_auth_list',
   // memory
